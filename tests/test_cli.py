@@ -20,7 +20,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert parse_args([]) == Options(
         name="My App",
         python="3.12",
-        type_mode="standard",
+        type_mode="strict",
         profile="base",
         no_git=False,
         no_install_hooks=False,
@@ -36,7 +36,7 @@ def test_parse_args_all_options() -> None:
             "--python",
             "3.13",
             "--type-mode",
-            "strict",
+            "standard",
             "--profile",
             "desktop",
             "--no-git",
@@ -44,7 +44,7 @@ def test_parse_args_all_options() -> None:
             "--no-github-actions",
         ]
     )
-    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True)
+    assert options == Options("demo", "3.13", "standard", "desktop", True, True, True)
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))

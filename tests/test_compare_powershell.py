@@ -50,7 +50,10 @@ pytestmark = pytest.mark.skipif(
             ["-NoGit", "-NoInstallHooks", "-NoGitHubActions"],
         ),
         ([], []),
-        (["--python", "3.13", "--type-mode", "strict"], ["-Python", "3.13", "-TypeMode", "strict"]),
+        (
+            ["--python", "3.13", "--type-mode", "standard"],
+            ["-Python", "3.13", "-TypeMode", "standard"],
+        ),
     ],
     ids=["desktop-no-git-hooks-actions", "desktop-defaults", "desktop-python-type-mode"],
 )

@@ -75,6 +75,7 @@ SINGLE_SHARED_FILES = (
     FileSpec("base/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("scripts/base/check.py", "scripts/check.py"),
     FileSpec("scripts/base/fix.py", "scripts/fix.py"),
+    FileSpec("scripts/base/dev.py", "scripts/dev.py"),
 )
 """Files the single-layout profiles (``base``, ``desktop``) write identically.
 
@@ -92,6 +93,7 @@ BASE = Profile(
     uv_adds=SINGLE_UV_ADDS,
     files=(
         *SINGLE_SHARED_FILES,
+        FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
         FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
         FileSpec("base/gitattributes", ".gitattributes"),
         FileSpec("base/README.md", "README.md"),
@@ -112,7 +114,8 @@ DESKTOP = replace(
     uv_adds=(*SINGLE_UV_ADDS, UvAdd(dev=False, pins=("PY_PYSIDE6",))),
     files=(
         *SINGLE_SHARED_FILES,
-        FileSpec("desktop/pyproject.append.toml", "pyproject.toml", mode="append"),
+        FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
+        FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
         FileSpec("desktop/gitattributes", ".gitattributes"),
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/ui/__init__.py"),
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/models/__init__.py"),
@@ -138,6 +141,7 @@ SPLIT_SHARED_FILES = (
     FileSpec("web/gitattributes", ".gitattributes"),
     FileSpec("web/gitignore.append", ".gitignore", mode="append"),
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
+    FileSpec("scripts/web/dev.py", "scripts/dev.py"),
     ENV_EXAMPLE,
 )
 

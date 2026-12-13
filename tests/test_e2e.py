@@ -65,3 +65,14 @@ def test_scaffold_checks_pass(profile: str, tmp_path: Path) -> None:
     for script in ("scripts/check.py", "scripts/fix.py", "scripts/check.py"):
         _run([uv, "run", script], project, env)
     _run([uv, "run", "../scripts/check.py"], project / SUBFOLDER[profile], env)
+    if profile == "base":
+        completed = subprocess.run(
+            [uv, "run", "scripts/dev.py"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert "base-demo" in completed.stdout

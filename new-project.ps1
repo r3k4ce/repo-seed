@@ -4,7 +4,7 @@ param(
     [string]$Python = "3.12",
 
     [ValidateSet("off", "basic", "standard", "strict")]
-    [string]$TypeMode = "standard",
+    [string]$TypeMode = "strict",
 
     [ValidateSet("base", "desktop", "web", "game")]
     [string]$Profile = "base",
@@ -344,8 +344,36 @@ line-length = 100
 target-version = "$RuffTarget"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF"]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "SIM",
+    "C4",
+    "PT",
+    "RUF",
+    "BLE",
+    "S110",
+    "S112",
+    "C90",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PERF",
+    "RET",
+    "PIE",
+    "PGH003",
+    "PGH004",
+]
 ignore = []
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0913"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -523,6 +551,8 @@ engine-strict=true
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
     "skipLibCheck": true
   },
   "include": ["src"]
@@ -546,6 +576,8 @@ engine-strict=true
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
     "skipLibCheck": true
   },
   "include": ["src"]
@@ -642,6 +674,19 @@ export default tseslint.config(
       ecmaVersion: 2022,
       globals: globals.browser,
     },
+    rules: {
+      "complexity": ["error", 10],
+      "no-empty": ["error", { "allowEmptyCatch": false }],
+      "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/ban-ts-comment": [
+        "error",
+        {
+          "ts-ignore": true,
+          "ts-nocheck": true,
+          "ts-expect-error": "allow-with-description",
+        },
+      ],
+    },
   },
 );
 '@
@@ -671,6 +716,17 @@ export default tseslint.config(
     rules: {
       ...reactHooks.configs.recommended.rules,
       "react-refresh/only-export-components": ["warn", { allowConstantExport: true }],
+      "complexity": ["error", 10],
+      "no-empty": ["error", { "allowEmptyCatch": false }],
+      "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/ban-ts-comment": [
+        "error",
+        {
+          "ts-ignore": true,
+          "ts-nocheck": true,
+          "ts-expect-error": "allow-with-description",
+        },
+      ],
     },
   },
 );
@@ -813,6 +869,7 @@ Thumbs.db
     # templates/scripts/<profile>/.
     Write-TemplateFile -TemplateName "scripts/$Profile/check.py" -Path (Join-Path "scripts" "check.py")
     Write-TemplateFile -TemplateName "scripts/$Profile/fix.py" -Path (Join-Path "scripts" "fix.py")
+    Write-TemplateFile -TemplateName "scripts/web/dev.py" -Path (Join-Path "scripts" "dev.py")
 
     $FrontendSetupExtra = if ($Profile -eq "game") { "    Push-Location frontend; npm exec playwright install chromium; Pop-Location`n" } else { "" }
 
@@ -834,6 +891,7 @@ npm install), and run the checks.
 
 Backend source lives in backend/src/$BackendPackageName/. Frontend source lives in frontend/src/.
 
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py
     Push-Location backend; uv run uvicorn $BackendPackageName.main:app --reload; Pop-Location
@@ -1074,6 +1132,9 @@ if ($Profile -eq "desktop") {
     Write-TemplateFile -TemplateName "desktop/__main__.py" -Path (Join-Path (Join-Path "src" $PackageName) "__main__.py")
     Write-TemplateFile -TemplateName "desktop/test_desktop_smoke.py" -Path (Join-Path "tests" "test_desktop_smoke.py")
 }
+else {
+    Write-TemplateFile -TemplateName "base/__main__.py" -Path (Join-Path (Join-Path "src" $PackageName) "__main__.py")
+}
 
 Add-TextFile -Path "pyproject.toml" -Content @"
 
@@ -1083,17 +1144,35 @@ target-version = "$RuffTarget"
 
 [tool.ruff.lint]
 select = [
-    "E",    # pycodestyle errors
-    "F",    # Pyflakes
-    "I",    # import sorting
-    "B",    # bugbear: likely bugs
-    "UP",   # pyupgrade: modern Python syntax
-    "SIM",  # simplifications
-    "C4",   # cleaner comprehensions
-    "PT",   # pytest style
-    "RUF"   # Ruff-specific rules
+    "E",       # pycodestyle errors
+    "F",       # Pyflakes
+    "I",       # import sorting
+    "B",       # bugbear: likely bugs
+    "UP",      # pyupgrade: modern Python syntax
+    "SIM",     # simplifications
+    "C4",      # cleaner comprehensions
+    "PT",      # pytest style
+    "RUF",     # Ruff-specific rules
+    "BLE",     # blind except
+    "S110",    # try-except-pass
+    "S112",    # try-except-continue
+    "C90",     # McCabe complexity
+    "PLR0912", # too many branches
+    "PLR0913", # too many arguments
+    "PLR0915", # too many statements
+    "PERF",    # performance anti-patterns
+    "RET",     # unnecessary else/assignment before return
+    "PIE",     # redundant passes, duplicate dict keys
+    "PGH003",  # bare type: ignore
+    "PGH004",  # bare noqa
 ]
 ignore = []
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0913"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -1271,10 +1350,12 @@ repos:
 # desktop shares the base pair of helper scripts.
 Write-TemplateFile -TemplateName "scripts/base/check.py" -Path (Join-Path "scripts" "check.py")
 Write-TemplateFile -TemplateName "scripts/base/fix.py" -Path (Join-Path "scripts" "fix.py")
+Write-TemplateFile -TemplateName "scripts/base/dev.py" -Path (Join-Path "scripts" "dev.py")
 
 if ($Profile -eq "desktop") {
     $ReadmeCommands = @"
     uv run python -m $PackageName
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py
 "@
@@ -1282,6 +1363,7 @@ if ($Profile -eq "desktop") {
 }
 else {
     $ReadmeCommands = @"
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py
 "@

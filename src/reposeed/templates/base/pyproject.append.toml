@@ -4,17 +4,35 @@ target-version = "__RUFF_TARGET__"
 
 [tool.ruff.lint]
 select = [
-    "E",    # pycodestyle errors
-    "F",    # Pyflakes
-    "I",    # import sorting
-    "B",    # bugbear: likely bugs
-    "UP",   # pyupgrade: modern Python syntax
-    "SIM",  # simplifications
-    "C4",   # cleaner comprehensions
-    "PT",   # pytest style
-    "RUF"   # Ruff-specific rules
+    "E",       # pycodestyle errors
+    "F",       # Pyflakes
+    "I",       # import sorting
+    "B",       # bugbear: likely bugs
+    "UP",      # pyupgrade: modern Python syntax
+    "SIM",     # simplifications
+    "C4",      # cleaner comprehensions
+    "PT",      # pytest style
+    "RUF",     # Ruff-specific rules
+    "BLE",     # blind except
+    "S110",    # try-except-pass
+    "S112",    # try-except-continue
+    "C90",     # McCabe complexity
+    "PLR0912", # too many branches
+    "PLR0913", # too many arguments
+    "PLR0915", # too many statements
+    "PERF",    # performance anti-patterns
+    "RET",     # unnecessary else/assignment before return
+    "PIE",     # redundant passes, duplicate dict keys
+    "PGH003",  # bare type: ignore
+    "PGH004",  # bare noqa
 ]
 ignore = []
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0913"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -48,7 +66,8 @@ branch = true
 source = ["src"]
 omit = [
     ".venv/*",
-    "tests/*"
+    "tests/*",
+    "src/*/__main__.py"
 ]
 
 [tool.coverage.report]

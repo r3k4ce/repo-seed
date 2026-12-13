@@ -13,5 +13,6 @@ in pyproject.toml, run uv lock, then run the checks.
 
 Source code lives in src/__PACKAGE_NAME__/. Tests live in tests/.
 
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py

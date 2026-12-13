@@ -16,6 +16,7 @@ npm install), and run the checks.
 
 Backend source lives in backend/src/__BACKEND_PACKAGE_NAME__/. Frontend source lives in frontend/src/.
 
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py
     uv --directory backend run uvicorn __BACKEND_PACKAGE_NAME__.main:app --reload

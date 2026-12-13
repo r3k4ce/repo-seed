@@ -39,8 +39,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--type-mode",
         choices=TYPE_MODES,
-        default="standard",
-        help="Pyright mode. Defaults to standard.",
+        default="strict",
+        help="Pyright mode. Defaults to strict.",
     )
     parser.add_argument(
         "--profile",

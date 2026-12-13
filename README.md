@@ -46,9 +46,9 @@ See [Usage](#usage) for the full option list.
 
 - **`uv`** for Python packaging and dependency management
 - **Ruff** for linting and formatting
-- **Pyright** for static type checking (mode configurable via `--type-mode`)
+- **Pyright** for static type checking (defaults to `strict`; configurable via `--type-mode`)
 - **pytest** with coverage (branch coverage, 80% fail-under)
-- **Cross-platform check/fix scripts** (`uv run scripts/check.py`, `uv run scripts/fix.py`) that work the same on Linux and Windows
+- **Cross-platform runner and check/fix scripts** (`uv run scripts/dev.py`, `uv run scripts/check.py`, `uv run scripts/fix.py`) that work the same on Linux and Windows
 - **GitHub Actions** workflow at `.github/workflows/ci.yml`
 - **Pre-commit and pre-push hooks** via `pre-commit`
 - **Exact, tested dependency versions** from [`versions.env`](src/reposeed/versions.env), so every
@@ -103,7 +103,7 @@ output of `uv` and `pre-commit` is shortened to `...`.
 $ mkdir -p ~/Code/demo-app
 $ cd ~/Code/demo-app
 $ reposeed
-Creating Python project: demo-app (demo_app, Python 3.12, pyright standard, profile base)
+Creating Python project: demo-app (demo_app, Python 3.12, pyright strict, profile base)
 Initialized project `demo-app`
 Adding dev tooling...
 ...
@@ -126,9 +126,11 @@ The new project, without `.git/` and `.venv/`:
 |       `-- ci.yml
 |-- scripts/
 |   |-- check.py
+|   |-- dev.py
 |   `-- fix.py
 |-- src/demo_app/
-|   `-- __init__.py
+|   |-- __init__.py
+|   `-- __main__.py
 |-- tests/
 |   `-- test_smoke.py
 |-- .editorconfig
@@ -195,7 +197,7 @@ reposeed
 reposeed --name my-app
 reposeed --profile desktop
 reposeed --profile web
-reposeed --profile game --python 3.13 --type-mode strict
+reposeed --profile game --python 3.13 --type-mode standard
 reposeed --no-git --no-install-hooks --no-github-actions
 ```
 
@@ -203,7 +205,7 @@ Options (the same on every OS):
 
 * `--name`: project name. Defaults to the current directory name.
 * `--python`: Python version for `uv init`. Defaults to `3.12`.
-* `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `standard`.
+* `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `strict`.
 * `--profile`: scaffold profile: `base`, `desktop`, `web`, or `game`. Defaults to `base`.
 * `--no-git`: skip git initialization.
 * `--no-install-hooks`: skip pre-commit and pre-push hook installation.
@@ -223,11 +225,12 @@ not accepted.
 |-- tests/
 |-- scripts/
 |   |-- check.py
+|   |-- dev.py
 |   `-- fix.py
 `-- pyproject.toml
 ```
 
-Entrypoint: Python package in `src/<package>/`. Check with `uv run scripts/check.py`, the same command on every platform and profile.
+Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). Check with `uv run scripts/check.py`, the same command on every platform and profile.
 
 ### `desktop`
 
@@ -243,7 +246,7 @@ Entrypoint: Python package in `src/<package>/`. Check with `uv run scripts/check
 `-- pyproject.toml
 ```
 
-Entrypoint: `uv run python -m <package>`. UI starts in `src/<package>/ui/`.
+Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). UI starts in `src/<package>/ui/`.
 
 ### `web`
 
@@ -260,7 +263,7 @@ Entrypoint: `uv run python -m <package>`. UI starts in `src/<package>/ui/`.
 `-- scripts/
 ```
 
-Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; React app in `frontend/src/`.
+Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; React app in `frontend/src/`.
 
 ### `game`
 
@@ -280,7 +283,7 @@ Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; React app i
 `-- scripts/
 ```
 
-Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; Phaser scene code in `frontend/src/game/`.
+Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; Phaser scene code in `frontend/src/game/`.
 
 ## Keeping it reliable
 

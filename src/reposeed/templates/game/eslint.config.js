@@ -12,5 +12,18 @@ export default tseslint.config(
       ecmaVersion: 2022,
       globals: globals.browser,
     },
+    rules: {
+      "complexity": ["error", 10],
+      "no-empty": ["error", { "allowEmptyCatch": false }],
+      "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/ban-ts-comment": [
+        "error",
+        {
+          "ts-ignore": true,
+          "ts-nocheck": true,
+          "ts-expect-error": "allow-with-description",
+        },
+      ],
+    },
   },
 );

@@ -40,7 +40,7 @@ def _full_context() -> dict[str, str]:
         "BACKEND_PACKAGE_NAME": "demo_app_backend",
         "PYTHON_VERSION": "3.12",
         "RUFF_TARGET": "py312",
-        "TYPE_MODE": "standard",
+        "TYPE_MODE": "strict",
     }
     context.update({f"PIN_{key}": value for key, value in bundled_versions().items()})
     return context

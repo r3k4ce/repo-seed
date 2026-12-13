@@ -8,8 +8,10 @@ when ``<tool> <args>`` equals ``$FAKE_FAIL_ON``.
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -29,12 +31,25 @@ HELPER_END = "# --- end shared helper ---"
 FAKE_TOOL = """\
 import os
 import sys
+import time
 from pathlib import Path
 
 line = " ".join([{tool!r}, *sys.argv[1:]])
 venv = os.environ.get("VIRTUAL_ENV", "unset")
 with open({log!r}, "a", encoding="utf-8") as log:
     log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
+pid_dir = os.environ.get("FAKE_PID_DIR", "")
+if pid_dir:
+    (Path(pid_dir) / f"{tool}.pid").write_text(str(os.getpid()), encoding="utf-8")
+sleep_on = os.environ.get("FAKE_SLEEP_ON", "")
+if sleep_on in ({tool!r}, "both"):
+    time.sleep(10)
+wait_for = os.environ.get("FAKE_WAIT_FOR", "")
+if wait_for and pid_dir:
+    target = Path(pid_dir) / f"{{wait_for}}.pid"
+    deadline = time.monotonic() + 3.0
+    while not target.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 fail_on = os.environ.get("FAKE_FAIL_ON", "")
 sys.exit(3 if fail_on and line == fail_on else 0)
 """
@@ -123,23 +138,38 @@ def test_template_exists(profile: str, task: str) -> None:
 
 def test_every_profile_uses_a_tested_template() -> None:
     # desktop has no scripts/desktop/; it ships the base scripts, covered as "base" here.
-    tested = {f"scripts/{profile}/{task}.py" for profile, task in CASES}
+    tested = {f"scripts/{profile}/{task}.py" for profile, task in CASES} | {
+        "scripts/base/dev.py",
+        "scripts/web/dev.py",
+    }
     for profile in SCAFFOLD_PROFILES.values():
         scripts = {spec.template for spec in profile.files if spec.dest.startswith("scripts/")}
         assert scripts <= tested, profile.name
+        if profile.layout == "single":
+            assert "scripts/base/dev.py" in scripts
+        else:
+            assert "scripts/web/dev.py" in scripts
     desktop = SCAFFOLD_PROFILES["desktop"].files
     assert {spec.template for spec in desktop if spec.dest.startswith("scripts/")} == {
         "scripts/base/check.py",
         "scripts/base/fix.py",
+        "scripts/base/dev.py",
     }
 
 
 # The scaffolder writes LF and the e2e tests compare generated scripts to the
 # templates byte for byte, so a Windows checkout must not convert them to CRLF.
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
-def test_template_checks_out_with_lf(profile: str, task: str) -> None:
-    path = f"src/reposeed/templates/scripts/{profile}/{task}.py"
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        *(f"scripts/{profile}/{task}.py" for profile, task in CASES),
+        "scripts/base/dev.py",
+        "scripts/web/dev.py",
+    ],
+)
+def test_template_checks_out_with_lf(rel_path: str) -> None:
+    path = f"src/reposeed/templates/{rel_path}"
     completed = subprocess.run(
         ["git", "check-attr", "eol", "--", path],
         cwd=ROOT,
@@ -205,3 +235,191 @@ def test_prints_commands(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert "> uv run ruff format --check ." in completed.stdout
     assert "> uv run pytest" in completed.stdout
+
+
+def _dev_project(case_dir: Path, template_profile: str) -> Path:
+    project = case_dir / "project"
+    (project / "scripts").mkdir(parents=True)
+    (project / "backend").mkdir()
+    (project / "frontend").mkdir()
+    text = (TEMPLATES / template_profile / "dev.py").read_text(encoding="utf-8")
+    rendered = text.replace("__PACKAGE_NAME__", "demo_app").replace(
+        "__BACKEND_PACKAGE_NAME__", "demo_app_backend"
+    )
+    (project / "scripts" / "dev.py").write_text(rendered, encoding="utf-8")
+    return project
+
+
+def _dev_env(bin_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv"}
+    for name in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True, check=False
+        )
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_pid_gone(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while _pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def test_base_dev_runs_package_and_forwards_args(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py"), "--flag", "value"],
+        cwd=project / "backend",
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert _calls(log) == ["uv run python -m demo_app --flag value | cwd=project | venv=unset"]
+
+
+def test_base_dev_missing_uv(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path, tools=())
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode != 0
+    assert "error: 'uv' was not found on PATH" in completed.stderr
+    assert "Traceback" not in completed.stderr
+
+
+def test_base_dev_propagates_failure(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir, {"FAKE_FAIL_ON": "uv run python -m demo_app"}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 3
+
+
+def test_web_dev_missing_tool_starts_nothing(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path, tools=("uv",))
+    project = _dev_project(tmp_path, "web")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode != 0
+    assert "error: 'npm' was not found on PATH" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert _calls(log) == []
+
+
+def test_web_dev_starts_both_and_stops_sibling_on_exit(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "web")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project / "backend",
+        env=_dev_env(
+            bin_dir,
+            {
+                "FAKE_PID_DIR": str(pid_dir),
+                "FAKE_SLEEP_ON": "npm",
+                "FAKE_WAIT_FOR": "npm",
+                "FAKE_FAIL_ON": "uv run uvicorn demo_app_backend.main:app --reload",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 3
+    assert sorted(_calls(log)) == sorted(
+        [
+            "uv run uvicorn demo_app_backend.main:app --reload | cwd=backend | venv=unset",
+            "npm run dev | cwd=frontend | venv=unset",
+        ]
+    )
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(npm_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery differs on Windows")
+def test_web_dev_sigint_terminates_both(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "web")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir, {"FAKE_PID_DIR": str(pid_dir), "FAKE_SLEEP_ON": "both"}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (pid_dir / "uv.pid").exists() and (pid_dir / "npm.pid").exists():
+                break
+            time.sleep(0.05)
+        assert (pid_dir / "uv.pid").exists()
+        assert (pid_dir / "npm.pid").exists()
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 0
+    assert "Traceback" not in stderr
+    assert len(_calls(log)) == 2
+    uv_pid = int((pid_dir / "uv.pid").read_text(encoding="utf-8"))
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(uv_pid)
+    assert _wait_for_pid_gone(npm_pid)

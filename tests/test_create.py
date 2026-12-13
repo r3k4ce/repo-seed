@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from tests.fakes import FakeRunner, tree
 BASE = Options(
     name="demo-app",
     python="3.12",
-    type_mode="standard",
+    type_mode="strict",
     profile="base",
     no_git=False,
     no_install_hooks=False,
@@ -70,7 +71,7 @@ def test_base_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating Python project: demo-app "
-        "(demo_app, Python 3.12, pyright standard, profile base)\n"
+        "(demo_app, Python 3.12, pyright strict, profile base)\n"
         "Adding dev tooling...\n"
         "Adding runtime dependencies...\n"
         "Installing pre-commit and pre-push hooks...\n"
@@ -104,7 +105,7 @@ def test_base_no_install_hooks(tmp_path: Path, capsys: pytest.CaptureFixture[str
 
 def test_base_files(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    _create(replace(BASE, python="3.13", type_mode="strict"), project)
+    _create(replace(BASE, python="3.13", type_mode="standard"), project)
     files = sorted(
         path.relative_to(project).as_posix()
         for path in project.rglob("*")
@@ -121,8 +122,10 @@ def test_base_files(tmp_path: Path) -> None:
         "README.md",
         "pyproject.toml",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
         "src/demo_app/__init__.py",
+        "src/demo_app/__main__.py",
         "tests/test_smoke.py",
     ]
     pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
@@ -130,7 +133,7 @@ def test_base_files(tmp_path: Path) -> None:
     assert "dependencies = []\n" in pyproject
     assert 'build-backend = "uv_build"\n[tool.ruff]\n' in pyproject
     assert 'target-version = "py313"' in pyproject
-    assert 'typeCheckingMode = "strict"' in pyproject
+    assert 'typeCheckingMode = "standard"' in pyproject
     assert 'pythonVersion = "3.13"' in pyproject
     gitignore = (project / ".gitignore").read_text(encoding="utf-8")
     assert gitignore.startswith("# Python-generated files\n")
@@ -150,6 +153,69 @@ def test_base_files(tmp_path: Path) -> None:
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/base/check.py"
     )
+    assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
+        "scripts/base/dev.py"
+    ).replace("__PACKAGE_NAME__", "demo_app")
+    assert "from demo_app import project_name\n" in (
+        project / "src/demo_app/__main__.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_base_default_type_mode_is_strict(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(BASE, project)
+    pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'typeCheckingMode = "strict"' in pyproject
+
+
+def test_ruff_rules_are_tightened(tmp_path: Path) -> None:
+    for profile, toml_rel in (
+        ("base", "pyproject.toml"),
+        ("desktop", "pyproject.toml"),
+        ("web", "backend/pyproject.toml"),
+        ("game", "backend/pyproject.toml"),
+    ):
+        project = _project(tmp_path / profile)
+        _create(replace(BASE, profile=profile), project)
+        pyproject = (project / toml_rel).read_text(encoding="utf-8")
+        for rule in (
+            '"BLE"',
+            '"S110"',
+            '"S112"',
+            '"C90"',
+            '"PLR0912"',
+            '"PLR0913"',
+            '"PLR0915"',
+            '"PERF"',
+            '"RET"',
+            '"PIE"',
+            '"PGH003"',
+            '"PGH004"',
+        ):
+            assert rule in pyproject, (profile, rule)
+        assert '"PLR"' not in pyproject
+        assert '"PLR2004"' not in pyproject
+        assert "[tool.ruff.lint.mccabe]\nmax-complexity = 10" in pyproject
+        assert '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["PLR0913"]' in pyproject
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+def test_frontend_configs_are_tightened(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    tsconfig = json.loads((project / "frontend/tsconfig.app.json").read_text(encoding="utf-8"))
+    compiler = tsconfig["compilerOptions"]
+    assert compiler["noUncheckedIndexedAccess"] is True
+    assert compiler["noImplicitReturns"] is True
+
+    eslint = (project / "frontend/eslint.config.js").read_text(encoding="utf-8")
+    assert '"complexity": ["error", 10]' in eslint
+    assert '"no-empty": ["error", { "allowEmptyCatch": false }]' in eslint
+    assert '"@typescript-eslint/no-explicit-any": "error"' in eslint
+    assert '"@typescript-eslint/ban-ts-comment":' in eslint
+    assert '"ts-ignore": true' in eslint
+    assert '"ts-nocheck": true' in eslint
+    assert '"ts-expect-error": "allow-with-description"' in eslint
 
 
 def test_base_no_github_actions(tmp_path: Path) -> None:
@@ -317,7 +383,7 @@ def test_web_missing_node(tmp_path: Path) -> None:
 
 def test_web_files(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    _create(replace(WEB, python="3.13", type_mode="strict"), project)
+    _create(replace(WEB, python="3.13", type_mode="standard"), project)
     files = sorted(
         path.relative_to(project).as_posix()
         for path in project.rglob("*")
@@ -352,13 +418,14 @@ def test_web_files(tmp_path: Path) -> None:
         "frontend/tsconfig.node.json",
         "frontend/vite.config.ts",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
     ]
     pyproject = (project / "backend/pyproject.toml").read_text(encoding="utf-8")
     assert pyproject.startswith('[project]\nname = "demo-app-backend"\n')
     assert 'build-backend = "uv_build"\n[tool.ruff]\n' in pyproject
     assert 'target-version = "py313"' in pyproject
-    assert 'typeCheckingMode = "strict"' in pyproject
+    assert 'typeCheckingMode = "standard"' in pyproject
     assert 'pythonVersion = "3.13"' in pyproject
     assert (project / ".gitignore").read_text(encoding="utf-8").startswith("# Python\n")
     assert (
@@ -380,6 +447,16 @@ def test_web_files(tmp_path: Path) -> None:
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/web/check.py"
     )
+    assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
+        "scripts/web/dev.py"
+    ).replace("__BACKEND_PACKAGE_NAME__", "demo_app_backend")
+
+
+def test_web_default_type_mode_is_strict(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(WEB, project)
+    pyproject = (project / "backend/pyproject.toml").read_text(encoding="utf-8")
+    assert 'typeCheckingMode = "strict"' in pyproject
 
 
 def test_playwright_installs_browser_after_npm(
@@ -458,6 +535,7 @@ def test_game_files(tmp_path: Path) -> None:
         "frontend/tsconfig.node.json",
         "frontend/vite.config.ts",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
     ]
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
@@ -487,7 +565,6 @@ def test_game_files(tmp_path: Path) -> None:
 DESKTOP = replace(BASE, profile="desktop")
 PYSIDE6_ADD = f"uv add {pin('PY_PYSIDE6')} | ."
 DESKTOP_PATHS = [
-    "src/demo_app/__main__.py",
     "src/demo_app/models/__init__.py",
     "src/demo_app/services/__init__.py",
     "src/demo_app/ui/__init__.py",
@@ -508,7 +585,7 @@ def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating Python project: demo-app "
-        "(demo_app, Python 3.12, pyright standard, profile desktop)\n"
+        "(demo_app, Python 3.12, pyright strict, profile desktop)\n"
         "Adding dev tooling...\n"
         "Adding runtime dependencies...\n"
         "Installing pre-commit and pre-push hooks...\n"
@@ -540,11 +617,11 @@ def test_desktop_files(tmp_path: Path) -> None:
             "UI code lives in src/demo_app/ui/. Tests live in tests/.",
         )
         .replace(
-            "    uv run scripts/check.py\n",
-            "    uv run python -m demo_app\n    uv run scripts/check.py\n",
+            "    uv run scripts/dev.py\n",
+            "    uv run python -m demo_app\n    uv run scripts/dev.py\n",
         ),
-        "pyproject.toml": base["pyproject.toml"].replace(
-            '    "tests/*"\n]', '    "tests/*",\n    "src/*/__main__.py"\n]'
+        "src/demo_app/__main__.py": read_template("desktop/__main__.py").replace(
+            "__PACKAGE_NAME__", "demo_app"
         ),
         ".gitattributes": base[".gitattributes"].replace(
             "*.txt text eol=lf\n", "*.txt text eol=lf\n*.ps1 text eol=lf\n"
@@ -558,7 +635,12 @@ def test_desktop_files(tmp_path: Path) -> None:
             "      - name: Sync dependencies\n",
         ),
     }
-    for path in ("README.md", "pyproject.toml", ".gitattributes", ".github/workflows/ci.yml"):
+    for path in (
+        "README.md",
+        "src/demo_app/__main__.py",
+        ".gitattributes",
+        ".github/workflows/ci.yml",
+    ):
         assert expected[path] != base[path], path
     assert {path: desktop[path] for path in base} == expected
 
@@ -567,6 +649,7 @@ def test_desktop_files(tmp_path: Path) -> None:
         "Source code lives in src/demo_app/. UI code lives in src/demo_app/ui/. "
         "Tests live in tests/.\n\n"
         "    uv run python -m demo_app\n"
+        "    uv run scripts/dev.py\n"
         "    uv run scripts/check.py\n"
         "    uv run scripts/fix.py\n"
     )
