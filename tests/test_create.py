@@ -30,14 +30,17 @@ def pin(key: str) -> str:
     return f"{PIN_PACKAGES[key]}=={VERSIONS[key]}"
 
 
-DEV_ADD = (
-    f"uv add --dev {pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
-    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')} | ."
+DEV_PINS_ARGS = (
+    f"{pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
+    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')}"
 )
+DEV_ADD = f"uv add --frozen --dev {DEV_PINS_ARGS} | ."
+WEB_DEV_ADD = f"uv add --dev {DEV_PINS_ARGS} | backend"
 RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} | ."
 WEB_RUNTIME_ADD = (
-    f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
+    f"uv add --frozen {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
 )
+HOOKS_INSTALL = "uv run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
 NO_HOOKS = "Warning: No .git directory found. Skipping hook installation.\n"
 
 
@@ -60,8 +63,7 @@ def test_base_calls(tmp_path: Path) -> None:
         "uv init --package --no-workspace --name demo-app --python 3.12 | .",
         DEV_ADD,
         RUNTIME_ADD,
-        "uv run pre-commit install | .",
-        "uv run pre-commit install --hook-type pre-push | .",
+        HOOKS_INSTALL,
     ]
 
 
@@ -260,7 +262,7 @@ WEB_CALLS = [
     "git init | .",
     WEB_INIT,
     WEB_RUNTIME_ADD,
-    DEV_ADD.replace("| .", "| backend"),
+    WEB_DEV_ADD,
     "npm install --no-audit --legacy-peer-deps | frontend",
     "uv --project backend run pre-commit install --hook-type pre-push | .",
 ]
@@ -290,7 +292,7 @@ def test_web_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "node --version | .",
         WEB_INIT,
         WEB_RUNTIME_ADD,
-        DEV_ADD.replace("| .", "| backend"),
+        WEB_DEV_ADD,
         "npm install --no-audit --legacy-peer-deps | frontend",
     ]
     assert not (project / ".git").exists()
@@ -485,7 +487,7 @@ def test_game_files(tmp_path: Path) -> None:
 
 
 DESKTOP = replace(BASE, profile="desktop")
-PYSIDE6_ADD = f"uv add {pin('PY_PYSIDE6')} | ."
+DESKTOP_RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_PYSIDE6')} | ."
 DESKTOP_PATHS = [
     "src/demo_app/__main__.py",
     "src/demo_app/models/__init__.py",
@@ -500,7 +502,7 @@ def test_desktop_calls(tmp_path: Path) -> None:
     base = _create(BASE, _project(tmp_path / "base")).calls
     desktop = _create(DESKTOP, _project(tmp_path / "desktop")).calls
     runtime = base.index(RUNTIME_ADD)
-    assert desktop == [*base[: runtime + 1], PYSIDE6_ADD, *base[runtime + 1 :]]
+    assert desktop == [*base[:runtime], DESKTOP_RUNTIME_ADD, *base[runtime + 1 :]]
 
 
 def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -644,3 +646,19 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_uv_add_defers_sync_and_merges_hooks(tmp_path: Path, name: str) -> None:
+    runner = _create(replace(BASE, profile=name), _project(tmp_path))
+    uv_adds = [call for call in runner.calls if call.startswith("uv add ")]
+    assert len(uv_adds) == 2
+    assert all(" --frozen " in call for call in uv_adds[:-1])
+    assert " --frozen " not in uv_adds[-1]
+    if name == "desktop":
+        assert pin("PY_PYTHON_DOTENV") in uv_adds[-1]
+        assert pin("PY_PYSIDE6") in uv_adds[-1]
+    hook_calls = [call for call in runner.calls if "pre-commit install" in call]
+    assert len(hook_calls) == 1
+    if name in ("base", "desktop"):
+        assert hook_calls == [HOOKS_INSTALL]

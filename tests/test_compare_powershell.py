@@ -25,15 +25,36 @@ DELIBERATE_COMMAND_CHANGE = " --no-workspace"
 """Flag the Python scaffolder passes to ``uv init`` and new-project.ps1 does not.
 
 Without it, ``uv init`` below a folder holding a ``pyproject.toml`` makes the new
-project a member of that parent workspace. It is removed from the Python call log
-before the logs are compared; nothing else in the calls may differ."""
+project a member of that parent workspace. The Python scaffolder also passes
+``--frozen`` on intermediate ``uv add`` calls, combines the desktop runtime pins
+into one ``uv add`` call, and installs both Git hooks in one ``pre-commit install``
+call. These deliberate optimizations are normalized back to the PowerShell call
+sequence before the logs are compared; nothing else in the calls may differ."""
+
+_MERGED_HOOKS_CALL = "uv run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
 
 
 def _without_deliberate_change(calls: list[str]) -> list[str]:
-    return [
-        call.replace(DELIBERATE_COMMAND_CHANGE, "", 1) if call.startswith("uv init ") else call
-        for call in calls
-    ]
+    normalized: list[str] = []
+    for call in calls:
+        if call.startswith("uv init "):
+            normalized.append(call.replace(DELIBERATE_COMMAND_CHANGE, "", 1))
+        elif call.startswith("uv add --frozen "):
+            normalized.append(call.replace(" --frozen", "", 1))
+        elif call.startswith("uv add ") and " PySide6==" in call:
+            command, cwd = call.split(" | ", 1)
+            runtime_pins = command.removeprefix("uv add ").split()
+            normalized.extend(f"uv add {pin} | {cwd}" for pin in runtime_pins)
+        elif call == _MERGED_HOOKS_CALL:
+            normalized.extend(
+                [
+                    "uv run pre-commit install | .",
+                    "uv run pre-commit install --hook-type pre-push | .",
+                ]
+            )
+        else:
+            normalized.append(call)
+    return normalized
 
 
 pytestmark = pytest.mark.skipif(
