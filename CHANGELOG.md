@@ -28,11 +28,10 @@ See the README for the current project description and usage.
 - **Breaking:** RepoSeed is a Python package, installed with
   `uv tool install git+https://github.com/r3k4ce/repo-seed` or
   `uv tool install --editable <checkout>`. `uv` is the only requirement.
-  The Bash scaffolder `new-project.sh` and the installers `install.sh` and
-  `install.ps1` are removed; delete `~/.local/bin/reposeed` and
-  `~/.local/share/reposeed` from the old installer before installing. The
-  PowerShell scaffolder `new-project.ps1` is no longer an entry point; it
-  stays in the repository for now only as a CI comparison reference.
+  The legacy scaffolders `new-project.sh` and `new-project.ps1` and the
+  installers `install.sh` and `install.ps1` are removed; delete
+  `~/.local/bin/reposeed` and `~/.local/share/reposeed` from the old installer
+  before installing.
 - **Breaking:** PowerShell-style options (`-Name`, `-Profile`, `-NoGit`, ...)
   are gone; `reposeed` takes the same `--options` on every OS.
 - The `desktop` profile works on Linux (and every other OS), not only from

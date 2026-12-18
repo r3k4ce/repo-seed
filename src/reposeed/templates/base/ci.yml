@@ -22,7 +22,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python
-        run: uv python install
+        run: uv python install__CI_EXTRA_STEPS__
 
       - name: Sync dependencies
         run: uv sync --locked --dev
