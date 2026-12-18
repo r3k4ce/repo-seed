@@ -1,14 +1,20 @@
+import json
+import os
+import stat
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import reposeed.create
+import reposeed.rollback
 from reposeed.cli import Options
 from reposeed.create import create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import read_template
-from reposeed.tools import SetupError
+from reposeed.rollback import MARKER_NAME
+from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -646,6 +652,270 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
+    """Snapshot every file (bytes) and directory (None) below ``root`` including dotfiles."""
+    result: dict[str, bytes | None] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            rel = (base / name).relative_to(root).as_posix()
+            result[rel] = None
+        for name in filenames:
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            result[rel] = path.read_bytes()
+    return result
+
+
+class FailingRunner(FakeRunner):
+    """FakeRunner that injects an error on a matching command prefix."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        fail_on: tuple[str, ...],
+        error: BaseException,
+        create_before_fail: bool = False,
+        readonly_git: bool = False,
+    ) -> None:
+        super().__init__(root)
+        self.fail_on = fail_on
+        self.error = error
+        self.create_before_fail = create_before_fail
+        self.readonly_git = readonly_git
+
+    def run(self, command: Sequence[str], cwd: Path) -> None:
+        if tuple(command[: len(self.fail_on)]) == self.fail_on:
+            if self.create_before_fail:
+                (cwd / ".partial-artifact").write_text("partial\n", encoding="utf-8")
+            raise self.error
+        super().run(command, cwd)
+        if self.readonly_git and (self.root / ".git").is_dir():
+            pack_dir = self.root / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            pack_file = pack_dir / "pack-test.idx"
+            pack_file.write_bytes(b"readonly-git-object")
+            os.chmod(pack_file, stat.S_IREAD)
+
+
+@pytest.mark.parametrize("profile", ["base", "desktop", "web", "game"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add"], 2),
+        KeyboardInterrupt(),
+        PermissionError(13, "Permission denied"),
+    ],
+    ids=["command", "interrupt", "oserror"],
+)
+def test_rollback_restores_empty_folder_across_profiles(
+    tmp_path: Path, profile: str, error: BaseException
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=error, create_before_fail=True)
+    with pytest.raises(type(error)):
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert _snapshot_tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("profile", "fail_on"),
+    [
+        ("base", ("uv", "init")),
+        ("base", ("uv", "add")),
+        ("base", ("uv", "run", "pre-commit")),
+        ("web", ("git", "init")),
+        ("web", ("npm", "install")),
+        ("game", ("npm", "exec", "playwright")),
+        ("game", ("uv", "--project", "backend", "run", "pre-commit")),
+    ],
+)
+def test_rollback_at_every_command_step(
+    tmp_path: Path, profile: str, fail_on: tuple[str, ...]
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=fail_on,
+        error=CommandError(list(fail_on), 3),
+        create_before_fail=True,
+    )
+    with pytest.raises(CommandError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert info.value.code == 3
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (project / ".gitignore").write_text("custom.log\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    real_write = reposeed.create.write_file
+    calls = 0
+
+    def flaky_write(path: Path, text: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("disk full")
+        real_write(path, text)
+
+    monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
+    runner = FakeRunner(project)
+    with pytest.raises(OSError, match="disk full"):
+        create(BASE, runner, project, tmp_path / "home")
+    assert _snapshot_tree(project) == before
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_rollback_preserves_preexisting_files_and_gitignore(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# user rules\nsecret.env\n", encoding="utf-8")
+    (project / "notes").mkdir()
+    (project / "notes" / "todo.txt").write_text("keep me\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    fail_on = ("uv", "run", "pre-commit") if profile == "base" else ("npm", "install")
+    runner = FailingRunner(project, fail_on=fail_on, error=CommandError(list(fail_on), 1))
+    with pytest.raises(CommandError):
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+
+    assert _snapshot_tree(project) == before
+
+
+def test_retry_succeeds_immediately_after_failed_run(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    failing = FailingRunner(
+        project,
+        fail_on=("npm", "install"),
+        error=CommandError(["npm", "install"], 1),
+    )
+    with pytest.raises(CommandError):
+        create(WEB, failing, project, tmp_path / "home")
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend").exists()
+    assert not (project / "frontend").exists()
+
+    # Immediate retry without --force or manual cleanup succeeds.
+    _create(WEB, project)
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_rollback_removes_readonly_git_files(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=("uv", "add"),
+        error=CommandError(["uv", "add"], 1),
+        readonly_git=True,
+    )
+    with pytest.raises(CommandError):
+        create(BASE, runner, project, tmp_path / "home")
+    assert _snapshot_tree(project) == before
+
+
+def test_marker_removed_on_success(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(BASE, project)
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_refuses_incomplete_marker_without_force(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / MARKER_NAME).write_text('{"created": []}\n', encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert MARKER_NAME in str(info.value)
+    assert "--force" in str(info.value)
+    assert runner.calls == []
+
+
+def test_force_recovers_from_fresh_paths_and_incomplete_marker(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("stale\n", encoding="utf-8")
+    (project / "leftover_dir").mkdir()
+    (project / "leftover_dir" / "partial.txt").write_text("stale\n", encoding="utf-8")
+    (project / MARKER_NAME).write_text(
+        json.dumps({"created": ["leftover_dir", "leftover_dir/partial.txt"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    _create(replace(BASE, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "leftover_dir").exists()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert (
+        (project / "pyproject.toml")
+        .read_text(encoding="utf-8")
+        .startswith('[project]\nname = "demo-app"\n')
+    )
+
+
+def test_force_handles_corrupt_marker_and_split_fresh_paths(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "backend").mkdir()
+    (project / "backend" / "stale.py").write_text("old\n", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / MARKER_NAME).write_text("not-valid-json", encoding="utf-8")
+
+    _create(replace(WEB, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend" / "stale.py").exists()
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+
+
+def test_force_still_refuses_home(tmp_path: Path) -> None:
+    runner = FakeRunner(tmp_path)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, force=True), runner, tmp_path, tmp_path)
+    assert str(info.value) == (
+        f"Refusing to scaffold directly in HOME: {tmp_path.resolve()}. "
+        "Create and enter a project directory first."
+    )
+    assert runner.calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rollback_failure_leaves_marker_and_preserves_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    real_remove = reposeed.rollback._remove_entry
+
+    def locked_remove(path: Path) -> None:
+        if path.name == "pyproject.toml":
+            raise PermissionError(13, "file is locked")
+        real_remove(path)
+
+    monkeypatch.setattr(reposeed.rollback, "_remove_entry", locked_remove)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=CommandError(["uv", "add"], 9))
+    with pytest.raises(CommandError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert info.value.code == 9
+    assert (project / MARKER_NAME).is_file()
+    assert (project / "pyproject.toml").is_file()
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))
