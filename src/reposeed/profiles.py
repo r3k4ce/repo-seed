@@ -52,7 +52,6 @@ class Profile:
     npm_install: bool
     playwright: bool
     hooks: Literal["per_tool", "pre_push"]
-    fresh_paths: tuple[str, ...]
     needs_node: bool
 
 
@@ -100,7 +99,6 @@ BASE = Profile(
     npm_install=False,
     playwright=False,
     hooks="per_tool",
-    fresh_paths=("pyproject.toml",),
     needs_node=False,
 )
 
@@ -124,8 +122,6 @@ DESKTOP = replace(
         FileSpec("desktop/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
 )
-
-SPLIT_FRESH_PATHS = ("backend", "frontend", "package.json", "pyproject.toml")
 
 SPLIT_SHARED_FILES = (
     FileSpec("common/init.py", "backend/src/__BACKEND_PACKAGE_NAME__/__init__.py"),
@@ -174,7 +170,6 @@ WEB = Profile(
     npm_install=True,
     playwright=False,
     hooks="pre_push",
-    fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
 )
 
@@ -207,7 +202,6 @@ GAME = Profile(
     npm_install=True,
     playwright=True,
     hooks="pre_push",
-    fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
 )
 

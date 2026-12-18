@@ -1,3 +1,5 @@
+import stat
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -5,10 +7,10 @@ import pytest
 
 import reposeed.create
 from reposeed.cli import Options
-from reposeed.create import create
+from reposeed.create import ScaffoldError, create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import read_template
-from reposeed.tools import SetupError
+from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -172,14 +174,14 @@ def test_refuses_home(tmp_path: Path) -> None:
 
 def test_refuses_existing_pyproject(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    (project / "pyproject.toml").write_text("", encoding="utf-8")
+    (project / "pyproject.toml").write_text("existing", encoding="utf-8")
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(BASE, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        "pyproject.toml already exists. Run this only in a fresh project directory."
-    )
+    assert "Target directory is not empty (pyproject.toml)." in str(info.value)
+    assert "reposeed my-app" in str(info.value)
     assert runner.calls == []
+    assert (project / "pyproject.toml").read_text(encoding="utf-8") == "existing"
 
 
 @pytest.mark.parametrize(
@@ -257,8 +259,8 @@ WEB_INIT = (
 WEB_CALLS = [
     "uv --version | .",
     "node --version | .",
-    "git init | .",
     WEB_INIT,
+    "git init | .",
     WEB_RUNTIME_ADD,
     DEV_ADD.replace("| .", "| backend"),
     "npm install --no-audit --legacy-peer-deps | frontend",
@@ -592,9 +594,7 @@ def test_web_refuses_existing_path(tmp_path: Path, path: str) -> None:
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(WEB, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        f"{path} already exists. Run this only in a fresh project directory."
-    )
+    assert f"Target directory is not empty ({path})." in str(info.value)
     assert runner.calls == []
 
 
@@ -644,3 +644,237 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+def test_target_directory_mode_creates_folder_and_prints_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+    assert (target / "src/my_app/__init__.py").is_file()
+    captured = capsys.readouterr()
+    assert captured.out.endswith("\nDone. Next: cd my-app && uv run scripts/check.py\n")
+
+
+def test_target_directory_with_spaces_quotes_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "My App"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="My App", target=Path("My App"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    captured = capsys.readouterr()
+    assert captured.out.endswith('\nDone. Next: cd "My App" && uv run scripts/check.py\n')
+
+
+def test_dot_target_uses_standard_done_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = FakeRunner(project)
+    create(replace(BASE, target=Path(".")), runner, project, tmp_path / "home")
+    assert capsys.readouterr().out.endswith("\nDone. Next: uv run scripts/check.py\n")
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+@pytest.mark.parametrize(
+    ("existing_rel", "expected_entry"),
+    [
+        ("README.md", "README.md"),
+        (".editorconfig", ".editorconfig"),
+        (".github/workflows/ci.yml", ".github"),
+        ("src/existing.py", "src"),
+    ],
+)
+def test_refuses_non_empty_folder_for_all_profiles(
+    tmp_path: Path, profile: str, existing_rel: str, expected_entry: str
+) -> None:
+    project = _project(tmp_path)
+    existing = project / existing_rel
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("keep me", encoding="utf-8")
+
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert expected_entry in str(info.value)
+    assert "reposeed my-app" in str(info.value)
+    assert runner.calls == []
+    assert existing.read_text(encoding="utf-8") == "keep me"
+
+
+def test_refuses_non_empty_folder_truncates_sample_entries(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    for idx in range(7):
+        (project / f"file{idx}.txt").write_text("x", encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert "file0.txt, file1.txt, file2.txt, file3.txt, file4.txt (+2 more)" in str(info.value)
+
+
+def test_refuses_existing_file_as_target_or_parent(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    blocker = workspace / "not-a-dir"
+    blocker.write_text("data", encoding="utf-8")
+
+    runner = FakeRunner(blocker)
+    with pytest.raises(SetupError, match="not a directory"):
+        create(replace(BASE, target=Path("not-a-dir")), runner, workspace, tmp_path / "home")
+    with pytest.raises(SetupError, match="Parent path is not a directory"):
+        create(replace(BASE, target=Path("not-a-dir/sub")), runner, workspace, tmp_path / "home")
+    assert blocker.read_text(encoding="utf-8") == "data"
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+@pytest.mark.parametrize("keep_on_error", [False, True])
+def test_split_profile_failed_uv_init_leaves_no_git_dir(
+    tmp_path: Path, profile: str, keep_on_error: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingUvInitRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "init"]:
+                raise CommandError(command, 2)
+            super().run(command, cwd)
+
+    runner = FailingUvInitRunner(target)
+    options = replace(
+        BASE, name="my-app", profile=profile, target=Path("my-app"), keep_on_error=keep_on_error
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert isinstance(info.value.cause, CommandError)
+    assert not any(call.startswith("git init") for call in runner.calls)
+    assert not (target / ".git").exists()
+    if keep_on_error:
+        assert target.is_dir()
+        assert info.value.cleanup_status == "kept"
+    else:
+        assert not target.exists()
+        assert info.value.cleanup_status == "cleaned"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add", "ruff"], 7),
+        KeyboardInterrupt(),
+        PermissionError(13, "disk full"),
+    ],
+    ids=["command-error", "interrupt", "oserror"],
+)
+def test_cleanup_removes_newly_created_target_including_readonly_git_files(
+    tmp_path: Path, error: BaseException
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "nested" / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                # Simulate Windows-style read-only git object created during uv init.
+                obj = cwd / ".git" / "objects" / "readonly"
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_text("blob", encoding="utf-8")
+                obj.chmod(stat.S_IREAD)
+                raise error
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("nested/my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cause is error
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "cleaned"
+    assert not target.exists()
+    assert not (workspace / "nested").exists()
+
+
+def test_keep_on_error_preserves_newly_created_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 3)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"), keep_on_error=True)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cleanup_status == "kept"
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+
+
+def test_cleanup_in_existing_empty_folder_keeps_folder_removes_created_entries(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 5)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+
+    assert info.value.created_root is False
+    assert info.value.cleanup_status == "cleaned"
+    assert project.is_dir()
+    assert list(project.iterdir()) == []
+
+
+def test_cleanup_failure_reports_failed_status_and_exact_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 4)
+            super().run(command, cwd)
+
+    def locked_remove(_path: Path) -> None:
+        raise PermissionError(13, "file is in use")
+
+    monkeypatch.setattr(reposeed.create, "_remove_tree", locked_remove)
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.target == target
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "failed"
+    assert isinstance(info.value.cleanup_error, PermissionError)
+    assert target.is_dir()

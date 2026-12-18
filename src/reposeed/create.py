@@ -1,15 +1,18 @@
-"""Project creation: runs one profile from ``profiles.py`` in the current folder."""
+"""Project creation: runs one profile from ``profiles.py`` in a target folder."""
 
 import keyword
+import os
+import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from reposeed.naming import package_name, project_name, ruff_target
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
-from reposeed.render import append_file, read_template, render, write_file
-from reposeed.tools import Runner, SetupError, require_node, require_uv
+from reposeed.render import TemplateError, append_file, read_template, render, write_file
+from reposeed.tools import CommandError, Runner, SetupError, require_node, require_uv
 from reposeed.versions import VersionsError, bundled_versions
 
 if TYPE_CHECKING:
@@ -17,9 +20,14 @@ if TYPE_CHECKING:
 
 DONE = "Done. Next: uv run scripts/check.py"
 
+CleanupStatus = Literal["cleaned", "kept", "failed"]
+
 # Folders of the split layout, relative to the project root.
 BACKEND = "backend"
 FRONTEND = "frontend"
+
+# Maximum number of blocking entries shown when refusing a non-empty folder.
+_MAX_SAMPLE_ENTRIES = 5
 
 # Message and commands (run from the project root) for each hook style.
 _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
@@ -48,6 +56,35 @@ _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
 }
 
 
+class ScaffoldError(Exception):
+    """A failure that happened after scaffolding began mutating the target folder."""
+
+    def __init__(
+        self,
+        cause: BaseException,
+        target: Path,
+        *,
+        created_root: bool,
+        cleanup_status: CleanupStatus,
+        cleanup_error: OSError | None = None,
+    ) -> None:
+        self.cause = cause
+        self.target = target
+        self.created_root = created_root
+        self.cleanup_status = cleanup_status
+        self.cleanup_error = cleanup_error
+        super().__init__(str(cause))
+
+
+@dataclass(frozen=True)
+class _Preflight:
+    profile: Profile
+    root: Path
+    versions: Mapping[str, str]
+    context: dict[str, str]
+    header: str
+
+
 def _say(message: str) -> None:
     # Flush so our lines stay in order with the output of the tools we run.
     print(message, flush=True)
@@ -61,6 +98,12 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     if key not in versions:
         raise VersionsError(f"versions.env is missing {key}.")
     return versions[key]
+
+
+def _resolve_root(options: "Options", cwd: Path) -> Path:
+    if options.target is None:
+        return cwd
+    return options.target if options.target.is_absolute() else cwd / options.target
 
 
 def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) -> dict[str, str]:
@@ -79,16 +122,32 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
     return context
 
 
-def _check_folder(profile: Profile, root: Path, home: Path) -> None:
+def _check_folder(root: Path, home: Path) -> None:
     resolved_home = home.resolve()
     if root.resolve() == resolved_home:
         raise SetupError(
             f"Refusing to scaffold directly in HOME: {resolved_home}. "
             "Create and enter a project directory first."
         )
-    for path in profile.fresh_paths:
-        if (root / path).exists():
-            raise SetupError(f"{path} already exists. Run this only in a fresh project directory.")
+    if root.exists() or root.is_symlink():
+        if not root.is_dir():
+            raise SetupError(f"Target path exists and is not a directory: {root}")
+        entries = sorted(entry.name for entry in root.iterdir())
+        if entries:
+            sample = ", ".join(entries[:_MAX_SAMPLE_ENTRIES])
+            if len(entries) > _MAX_SAMPLE_ENTRIES:
+                sample += f" (+{len(entries) - _MAX_SAMPLE_ENTRIES} more)"
+            raise SetupError(
+                f"Target directory is not empty ({sample}). "
+                "Run reposeed in an empty directory or pass a new target folder path, "
+                "e.g. 'reposeed my-app'."
+            )
+        return
+    for parent in root.parents:
+        if parent.exists() or parent.is_symlink():
+            if not parent.is_dir():
+                raise SetupError(f"Parent path is not a directory: {parent}")
+            break
 
 
 def _check_names(profile: Profile, project: str) -> None:
@@ -108,6 +167,35 @@ def _check_names(profile: Profile, project: str) -> None:
             f'The project name "{uv_project}" is also the name of a package RepoSeed installs. '
             "Pass --name with a different name."
         )
+
+
+def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Preflight:
+    """Run all read-only validations before touching the filesystem."""
+    profile = PROFILES[options.profile]
+    root = _resolve_root(options, cwd)
+    _check_folder(root, home)
+    _check_names(profile, project_name(options.name))
+
+    versions = bundled_versions()
+    uv_min = _pin(versions, "UV_MIN")
+    node_min = _pin(versions, "NODE_MIN") if profile.needs_node else None
+    for add in profile.uv_adds:
+        for key in add.pins:
+            _pin(versions, key)
+
+    require_uv(runner, uv_min)
+    if node_min is not None:
+        require_node(runner, node_min, profile.name)
+
+    context = _context(profile, options, versions)
+    header = render(profile.header, context, source=f"{profile.name} header")
+    return _Preflight(
+        profile=profile,
+        root=root,
+        versions=versions,
+        context=context,
+        header=header,
+    )
 
 
 def _uv_add_command(add: UvAdd, versions: Mapping[str, str]) -> list[str]:
@@ -155,15 +243,17 @@ def _init_python(
         init += [project, "--python", options.python]
         if options.no_git:
             init += ["--vcs", "none"]
-    else:
-        # The repository is the root folder, so git is set up here, not by uv.
-        if not options.no_git:
-            if runner.which("git") is None:
-                _warn("git was not found on PATH. Skipping git init.")
-            else:
-                runner.run(["git", "init"], root)
-        init += [f"{project}-{BACKEND}", "--python", options.python, "--vcs", "none", BACKEND]
+        runner.run(init, root)
+        return
+
+    init += [f"{project}-{BACKEND}", "--python", options.python, "--vcs", "none", BACKEND]
     runner.run(init, root)
+    # The repository is the root folder, so git is set up here only after uv init succeeds.
+    if not options.no_git:
+        if runner.which("git") is None:
+            _warn("git was not found on PATH. Skipping git init.")
+        else:
+            runner.run(["git", "init"], root)
 
 
 def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
@@ -174,27 +264,120 @@ def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
         runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
 
 
+def _unlink_file(path: Path) -> None:
+    try:
+        path.unlink()
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
+
+
+def _remove_tree(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir():
+        _unlink_file(path)
+        return
+    for entry in list(path.iterdir()):
+        _remove_tree(entry)
+    try:
+        path.rmdir()
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        path.rmdir()
+
+
+def _missing_dirs(root: Path) -> list[Path]:
+    """Return ``root`` and any missing ancestor directories, deepest first."""
+    missing: list[Path] = []
+    current = root
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    return missing
+
+
+def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
+    if created_dirs:
+        if root.exists():
+            _remove_tree(root)
+        for parent in created_dirs[1:]:
+            if parent.exists():
+                parent.rmdir()
+        return
+
+    if not root.is_dir():
+        return
+    first_error: OSError | None = None
+    for entry in list(root.iterdir()):
+        try:
+            _remove_tree(entry)
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+def _done_message(options: "Options", root: Path, cwd: Path) -> str:
+    if options.target is None or root.resolve() == cwd.resolve():
+        return DONE
+    display = str(options.target)
+    if any(ch.isspace() for ch in display):
+        display = f'"{display}"'
+    return f"Done. Next: cd {display} && uv run scripts/check.py"
+
+
 def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
-    profile = PROFILES[options.profile]
-    _check_folder(profile, cwd, home)
-    _check_names(profile, project_name(options.name))
+    prepared = _preflight(options, runner, cwd, home)
+    profile = prepared.profile
+    root = prepared.root
+    versions = prepared.versions
+    context = prepared.context
 
-    versions = bundled_versions()
-    require_uv(runner, _pin(versions, "UV_MIN"))
-    if profile.needs_node:
-        require_node(runner, _pin(versions, "NODE_MIN"), profile.name)
+    created_dirs = _missing_dirs(root)
+    created_root = bool(created_dirs)
+    if created_root:
+        root.mkdir(parents=True, exist_ok=False)
 
-    context = _context(profile, options, versions)
-    _say(render(profile.header, context, source=f"{profile.name} header"))
+    try:
+        _say(prepared.header)
 
-    _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
-    python_dir = _python_dir(profile, cwd)
-    for add in profile.uv_adds:
-        if add.message:
-            _say(add.message)
-        runner.run(_uv_add_command(add, versions), python_dir)
+        _init_python(profile, options, context["PROJECT_NAME"], runner, root)
+        python_dir = _python_dir(profile, root)
+        for add in profile.uv_adds:
+            if add.message:
+                _say(add.message)
+            runner.run(_uv_add_command(add, versions), python_dir)
 
-    _write_files(profile, options, context, cwd)
-    _install_frontend(profile, runner, cwd)
-    _install_hooks(profile, options, runner, cwd)
-    _say(f"\n{DONE}")
+        _write_files(profile, options, context, root)
+        _install_frontend(profile, runner, root)
+        _install_hooks(profile, options, runner, root)
+    except (
+        CommandError,
+        KeyboardInterrupt,
+        OSError,
+        SetupError,
+        VersionsError,
+        TemplateError,
+    ) as error:
+        if options.keep_on_error:
+            cleanup_status: CleanupStatus = "kept"
+            cleanup_error: OSError | None = None
+        else:
+            try:
+                _cleanup_target(root, created_dirs)
+                cleanup_status = "cleaned"
+                cleanup_error = None
+            except OSError as exc:
+                cleanup_status = "failed"
+                cleanup_error = exc
+        raise ScaffoldError(
+            error,
+            root,
+            created_root=created_root,
+            cleanup_status=cleanup_status,
+            cleanup_error=cleanup_error,
+        ) from error
+
+    _say(f"\n{_done_message(options, root, cwd)}")
