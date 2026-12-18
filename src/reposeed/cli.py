@@ -9,6 +9,7 @@ from pathlib import Path
 from reposeed import __version__
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
+from reposeed.rollback import MARKER_NAME
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
 
@@ -24,6 +25,7 @@ class Options:
     no_git: bool
     no_install_hooks: bool
     no_github_actions: bool
+    force: bool = False
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -59,6 +61,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip GitHub Actions workflow generation.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Clean up leftover scaffold files and overwrite existing project paths.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
@@ -74,18 +81,35 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
         no_git=namespace.no_git,
         no_install_hooks=namespace.no_install_hooks,
         no_github_actions=namespace.no_github_actions,
+        force=namespace.force,
     )
 
 
-INCOMPLETE = "The project folder is incomplete; delete it and run reposeed again."
+ROLLED_BACK = "Partial files were rolled back. Run reposeed again to retry."
+INCOMPLETE = "Could not clean up all partial files; delete them manually or run reposeed --force."
 
 
-def _fail(code: int, error: BaseException | None = None, *, incomplete: bool = False) -> int:
-    """Print ``error: <error>`` and, once files may exist, the incomplete-folder hint."""
+def _cleanup_failed(cwd: Path) -> bool:
+    try:
+        return (cwd / MARKER_NAME).exists()
+    except OSError:
+        return True
+
+
+def _fail(
+    code: int,
+    error: BaseException | None = None,
+    *,
+    rolled_back: bool = False,
+    incomplete: bool = False,
+) -> int:
+    """Print ``error: <error>`` and, after a failed scaffold, rollback or cleanup guidance."""
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
     if incomplete:
         print(INCOMPLETE, file=sys.stderr)
+    elif rolled_back:
+        print(ROLLED_BACK, file=sys.stderr)
     return code
 
 
@@ -106,9 +130,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (SetupError, VersionsError, TemplateError) as error:
         return _fail(1, error)
     except CommandError as error:
-        return _fail(error.code, error, incomplete=True)
+        incomplete = _cleanup_failed(cwd)
+        return _fail(error.code, error, rolled_back=not incomplete, incomplete=incomplete)
     except KeyboardInterrupt:
-        return _fail(130, incomplete=True)
+        incomplete = _cleanup_failed(cwd)
+        return _fail(130, rolled_back=not incomplete, incomplete=incomplete)
     except OSError as error:
-        return _fail(1, error, incomplete=True)
+        incomplete = _cleanup_failed(cwd)
+        return _fail(1, error, rolled_back=not incomplete, incomplete=incomplete)
     return 0

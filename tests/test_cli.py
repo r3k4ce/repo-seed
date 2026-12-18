@@ -4,13 +4,12 @@ from pathlib import Path
 import pytest
 
 import reposeed.create
-from reposeed.cli import Options, main, parse_args
+from reposeed.cli import INCOMPLETE, ROLLED_BACK, Options, main, parse_args
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
+from reposeed.rollback import MARKER_NAME
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError
-
-INCOMPLETE = "The project folder is incomplete; delete it and run reposeed again."
 
 
 def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -25,6 +24,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         no_git=False,
         no_install_hooks=False,
         no_github_actions=False,
+        force=False,
     )
 
 
@@ -42,9 +42,10 @@ def test_parse_args_all_options() -> None:
             "--no-git",
             "--no-install-hooks",
             "--no-github-actions",
+            "--force",
         ]
     )
-    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True)
+    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True, True)
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))
@@ -81,6 +82,7 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert info.value.code == 0
     out = capsys.readouterr().out
     assert "--no-github-actions" in out
+    assert "--force" in out
     assert "--profile {base,desktop,web,game}" in out
 
 
@@ -106,11 +108,12 @@ def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:
         (
             CommandError(["uv", "add", "--dev", "pytest==9.1.1"], 7),
             7,
-            f"error: 'uv add --dev pytest==9.1.1' failed with exit code 7\n{INCOMPLETE}\n",
+            f"error: 'uv add --dev pytest==9.1.1' failed with exit code 7\n{ROLLED_BACK}\n",
         ),
     ],
 )
 def test_main_maps_errors(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error: Exception,
@@ -120,6 +123,7 @@ def test_main_maps_errors(
     def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
         raise error
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(reposeed.create, "create", failing_create)
     assert main([]) == code
     captured = capsys.readouterr()
@@ -131,21 +135,22 @@ def test_main_maps_errors(
 @pytest.mark.parametrize(
     ("error", "code", "message"),
     [
-        (KeyboardInterrupt(), 130, f"{INCOMPLETE}\n"),
+        (KeyboardInterrupt(), 130, f"{ROLLED_BACK}\n"),
         (
             FileNotFoundError(2, "No such file or directory", "frontend"),
             1,
-            f"error: [Errno 2] No such file or directory: 'frontend'\n{INCOMPLETE}\n",
+            f"error: [Errno 2] No such file or directory: 'frontend'\n{ROLLED_BACK}\n",
         ),
         (
             PermissionError(13, "Permission denied"),
             1,
-            f"error: [Errno 13] Permission denied\n{INCOMPLETE}\n",
+            f"error: [Errno 13] Permission denied\n{ROLLED_BACK}\n",
         ),
     ],
     ids=["interrupt", "missing-file", "permission"],
 )
 def test_main_maps_interrupt_and_os_errors(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error: BaseException,
@@ -155,10 +160,52 @@ def test_main_maps_interrupt_and_os_errors(
     def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
         raise error
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(reposeed.create, "create", failing_create)
     assert main([]) == code
     captured = capsys.readouterr()
     assert captured.err == message
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "prefix"),
+    [
+        (
+            CommandError(["npm", "install"], 5),
+            5,
+            "error: 'npm install' failed with exit code 5\n",
+        ),
+        (KeyboardInterrupt(), 130, ""),
+        (
+            PermissionError(13, "Permission denied"),
+            1,
+            "error: [Errno 13] Permission denied\n",
+        ),
+    ],
+    ids=["command", "interrupt", "oserror"],
+)
+def test_main_reports_incomplete_only_when_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+    code: int,
+    prefix: str,
+) -> None:
+    def failing_create_leaving_marker(
+        options: Options, runner: object, cwd: Path, home: Path
+    ) -> None:
+        (cwd / MARKER_NAME).write_text('{"created": ["pyproject.toml"]}\n', encoding="utf-8")
+        raise error
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reposeed.create, "create", failing_create_leaving_marker)
+    assert main([]) == code
+    captured = capsys.readouterr()
+    assert captured.err == f"{prefix}{INCOMPLETE}\n"
+    assert "--force" in captured.err
+    assert ROLLED_BACK not in captured.err
     assert captured.out == ""
 
 
@@ -183,4 +230,5 @@ def test_main_reports_missing_working_folder(
     assert captured.err.startswith("error: [Errno 2] ")
     assert captured.err.count("\n") == 1
     assert INCOMPLETE not in captured.err
+    assert ROLLED_BACK not in captured.err
     assert captured.out == ""

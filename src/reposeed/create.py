@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from reposeed.naming import package_name, project_name, ruff_target
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import append_file, read_template, render, write_file
+from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
 from reposeed.tools import Runner, SetupError, require_node, require_uv
 from reposeed.versions import VersionsError, bundled_versions
 
@@ -79,12 +80,19 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
     return context
 
 
-def _check_folder(profile: Profile, root: Path, home: Path) -> None:
+def _check_folder(profile: Profile, root: Path, home: Path, *, force: bool = False) -> None:
     resolved_home = home.resolve()
     if root.resolve() == resolved_home:
         raise SetupError(
             f"Refusing to scaffold directly in HOME: {resolved_home}. "
             "Create and enter a project directory first."
+        )
+    if force:
+        return
+    if (root / MARKER_NAME).exists():
+        raise SetupError(
+            f"{MARKER_NAME} exists from an incomplete run. "
+            "Run reposeed --force to clean up and retry."
         )
     for path in profile.fresh_paths:
         if (root / path).exists():
@@ -116,13 +124,18 @@ def _uv_add_command(add: UvAdd, versions: Mapping[str, str]) -> list[str]:
 
 
 def _write_files(
-    profile: Profile, options: "Options", context: Mapping[str, str], root: Path
+    profile: Profile,
+    options: "Options",
+    context: Mapping[str, str],
+    root: Path,
+    tracker: RollbackTracker,
 ) -> None:
     for spec in profile.files:
         if spec.when == "github_actions" and options.no_github_actions:
             continue
         text = render(read_template(spec.template), context, source=spec.template)
         path = root / render(spec.dest, context, source=spec.dest)
+        tracker.backup(path)
         if spec.mode == "append":
             append_file(path, text)
         else:
@@ -174,9 +187,25 @@ def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
         runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
 
 
+def _backup_known_files(
+    profile: Profile,
+    options: "Options",
+    context: Mapping[str, str],
+    root: Path,
+    tracker: RollbackTracker,
+) -> None:
+    """Back up pre-existing files that ``uv init`` or ``_write_files`` may modify."""
+    for name in (".gitignore", "README.md", ".python-version"):
+        tracker.backup(root / name)
+    for spec in profile.files:
+        if spec.when == "github_actions" and options.no_github_actions:
+            continue
+        tracker.backup(root / render(spec.dest, context, source=spec.dest))
+
+
 def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     profile = PROFILES[options.profile]
-    _check_folder(profile, cwd, home)
+    _check_folder(profile, cwd, home, force=options.force)
     _check_names(profile, project_name(options.name))
 
     versions = bundled_versions()
@@ -187,14 +216,31 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     context = _context(profile, options, versions)
     _say(render(profile.header, context, source=f"{profile.name} header"))
 
-    _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
-    python_dir = _python_dir(profile, cwd)
-    for add in profile.uv_adds:
-        if add.message:
-            _say(add.message)
-        runner.run(_uv_add_command(add, versions), python_dir)
+    if options.force:
+        cleanup_incomplete(cwd, profile.fresh_paths)
 
-    _write_files(profile, options, context, cwd)
-    _install_frontend(profile, runner, cwd)
-    _install_hooks(profile, options, runner, cwd)
+    tracker = RollbackTracker(cwd)
+    tracker.start()
+    try:
+        _backup_known_files(profile, options, context, cwd, tracker)
+        _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
+        tracker.sync()
+        python_dir = _python_dir(profile, cwd)
+        for add in profile.uv_adds:
+            if add.message:
+                _say(add.message)
+            runner.run(_uv_add_command(add, versions), python_dir)
+            tracker.sync()
+
+        _write_files(profile, options, context, cwd, tracker)
+        tracker.sync()
+        _install_frontend(profile, runner, cwd)
+        tracker.sync()
+        _install_hooks(profile, options, runner, cwd)
+        tracker.sync()
+    except BaseException:
+        tracker.rollback()
+        raise
+
+    tracker.commit()
     _say(f"\n{DONE}")
