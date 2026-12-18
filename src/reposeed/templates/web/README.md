@@ -3,7 +3,7 @@
 ## Setup
 
     uv --directory backend sync --dev
-    npm --prefix frontend install
+    npm --prefix frontend install__README_EXTRA_SETUP__
 
 Copy .env.example to .env only when real secrets are needed. Never commit .env.
 
