@@ -65,3 +65,26 @@ def test_scaffold_checks_pass(profile: str, tmp_path: Path) -> None:
     for script in ("scripts/check.py", "scripts/fix.py", "scripts/check.py"):
         _run([uv, "run", script], project, env)
     _run([uv, "run", "../scripts/check.py"], project / SUBFOLDER[profile], env)
+
+
+def test_scaffold_target_directory_mode(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    assert uv is not None, "uv is not on PATH"
+    env = _env("base")
+    project = tmp_path / "target-demo"
+
+    _run(
+        [
+            sys.executable,
+            "-m",
+            "reposeed",
+            "target-demo",
+            "--no-git",
+            "--no-install-hooks",
+            "--no-github-actions",
+        ],
+        tmp_path,
+        env,
+    )
+    assert project.is_dir()
+    _run([uv, "run", "scripts/check.py"], project, env)

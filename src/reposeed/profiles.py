@@ -52,8 +52,8 @@ class Profile:
     npm_install: bool
     playwright: bool
     hooks: Literal["per_tool", "pre_push"]
-    fresh_paths: tuple[str, ...]
     needs_node: bool
+    fresh_paths: tuple[str, ...] = ()
     template_context: tuple[tuple[str, str], ...] = ()
 
 
@@ -99,8 +99,8 @@ BASE = Profile(
     npm_install=False,
     playwright=False,
     hooks="per_tool",
-    fresh_paths=("pyproject.toml",),
     needs_node=False,
+    fresh_paths=("pyproject.toml",),
     template_context=(
         ("COVERAGE_EXTRA_OMIT", ""),
         ("GITATTRIBUTES_EXTRA_LF", ""),
@@ -189,8 +189,8 @@ WEB = Profile(
     npm_install=True,
     playwright=False,
     hooks="pre_push",
-    fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    fresh_paths=SPLIT_FRESH_PATHS,
     template_context=(
         ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
         ("README_EXTRA_SETUP", ""),
@@ -224,8 +224,8 @@ GAME = Profile(
     npm_install=True,
     playwright=True,
     hooks="pre_push",
-    fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    fresh_paths=SPLIT_FRESH_PATHS,
     template_context=(
         ("TSCONFIG_JSX_OPTION", ""),
         ("README_EXTRA_SETUP", "\n    npm --prefix frontend exec playwright install chromium"),

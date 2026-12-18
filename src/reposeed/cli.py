@@ -9,7 +9,6 @@ from pathlib import Path
 from reposeed import __version__
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
-from reposeed.rollback import MARKER_NAME
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
 
@@ -25,6 +24,8 @@ class Options:
     no_git: bool
     no_install_hooks: bool
     no_github_actions: bool
+    target: Path | None = None
+    keep_on_error: bool = False
     force: bool = False
 
 
@@ -32,9 +33,15 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reposeed",
         allow_abbrev=False,
-        description="Seed a clean, checked, agent-ready repo from the current directory.",
+        description="Seed a clean, checked, agent-ready repo into a target directory.",
     )
-    parser.add_argument("--name", help="Project name. Defaults to the current directory name.")
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Target project directory. Defaults to the current directory.",
+    )
+    parser.add_argument("--name", help="Project name. Defaults to the target directory name.")
     parser.add_argument(
         "--python", default="3.12", help="Python version for uv init. Defaults to 3.12."
     )
@@ -62,6 +69,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Skip GitHub Actions workflow generation.",
     )
     parser.add_argument(
+        "--keep-on-error",
+        action="store_true",
+        help="Keep partial files if scaffolding fails.",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Clean up leftover scaffold files and overwrite existing project paths.",
@@ -73,44 +85,58 @@ def _parser() -> argparse.ArgumentParser:
 def parse_args(argv: Sequence[str] | None = None) -> Options:
     namespace = _parser().parse_args(argv)
     name: str | None = namespace.name
+    raw_target: str | None = namespace.target
+    target = Path(raw_target) if raw_target is not None else None
+    if name is not None:
+        resolved_name = name
+    elif target is not None:
+        resolved_target = target if target.is_absolute() else Path.cwd() / target
+        resolved_name = resolved_target.resolve().name
+    else:
+        resolved_name = Path.cwd().name
     return Options(
-        name=name if name is not None else Path.cwd().name,
+        name=resolved_name,
         python=namespace.python,
         type_mode=namespace.type_mode,
         profile=namespace.profile,
         no_git=namespace.no_git,
         no_install_hooks=namespace.no_install_hooks,
         no_github_actions=namespace.no_github_actions,
+        target=target,
+        keep_on_error=namespace.keep_on_error,
         force=namespace.force,
     )
 
 
-ROLLED_BACK = "Partial files were rolled back. Run reposeed again to retry."
-INCOMPLETE = "Could not clean up all partial files; delete them manually or run reposeed --force."
-
-
-def _cleanup_failed(cwd: Path) -> bool:
-    try:
-        return (cwd / MARKER_NAME).exists()
-    except OSError:
-        return True
-
-
-def _fail(
-    code: int,
-    error: BaseException | None = None,
-    *,
-    rolled_back: bool = False,
-    incomplete: bool = False,
-) -> int:
-    """Print ``error: <error>`` and, after a failed scaffold, rollback or cleanup guidance."""
+def _fail(code: int, error: BaseException | None = None) -> int:
+    """Print ``error: <error>`` to stderr and return ``code``."""
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
-    if incomplete:
-        print(INCOMPLETE, file=sys.stderr)
-    elif rolled_back:
-        print(ROLLED_BACK, file=sys.stderr)
     return code
+
+
+def _recovery_message(
+    target: Path,
+    *,
+    created_root: bool,
+    cleanup_status: str,
+    cleanup_error: OSError | None,
+) -> str:
+    if cleanup_status == "cleaned":
+        if created_root:
+            return f"Cleaned up partial project directory: {target}"
+        return f"Cleaned up partial files in: {target}"
+    if cleanup_status == "kept":
+        return f"Partial files remain at {target} (--keep-on-error was set)."
+    if created_root:
+        return (
+            f"Partial files remain at {target} (cleanup failed: {cleanup_error}). "
+            f"Remove {target} before retrying."
+        )
+    return (
+        f"Partial files remain in {target} (cleanup failed: {cleanup_error}). "
+        f"Remove the created files inside {target} or run reposeed --force before retrying."
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -123,19 +149,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as error:
         return _fail(1, error)
 
-    from reposeed.create import create  # imported late so tests can replace it
+    from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
     try:
         create(options, SubprocessRunner(), cwd, home)
+    except ScaffoldError as failure:
+        cause = failure.cause
+        if isinstance(cause, CommandError):
+            code = cause.code
+        elif isinstance(cause, KeyboardInterrupt):
+            code = 130
+        else:
+            code = 1
+        if not isinstance(cause, KeyboardInterrupt):
+            print(f"error: {cause}", file=sys.stderr)
+        print(
+            _recovery_message(
+                failure.target,
+                created_root=failure.created_root,
+                cleanup_status=failure.cleanup_status,
+                cleanup_error=failure.cleanup_error,
+            ),
+            file=sys.stderr,
+        )
+        return code
     except (SetupError, VersionsError, TemplateError) as error:
         return _fail(1, error)
     except CommandError as error:
-        incomplete = _cleanup_failed(cwd)
-        return _fail(error.code, error, rolled_back=not incomplete, incomplete=incomplete)
+        return _fail(error.code, error)
     except KeyboardInterrupt:
-        incomplete = _cleanup_failed(cwd)
-        return _fail(130, rolled_back=not incomplete, incomplete=incomplete)
+        return 130
     except OSError as error:
-        incomplete = _cleanup_failed(cwd)
-        return _fail(1, error, rolled_back=not incomplete, incomplete=incomplete)
+        return _fail(1, error)
     return 0
