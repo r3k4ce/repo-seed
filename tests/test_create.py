@@ -644,3 +644,11 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_workflow_has_readonly_permissions(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "\npermissions:\n  contents: read\n" in ci
