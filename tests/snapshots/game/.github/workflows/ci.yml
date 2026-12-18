@@ -2,10 +2,15 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  backend:
     runs-on: ubuntu-latest
 
     steps:
@@ -17,6 +22,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python
+        working-directory: backend
         run: uv python install
 
       - name: Install backend dependencies
@@ -38,6 +44,12 @@ jobs:
       - name: Pytest
         working-directory: backend
         run: uv run --locked pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
 
       - name: Set up Node
         uses: actions/setup-node@v6
