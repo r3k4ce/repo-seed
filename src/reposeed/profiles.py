@@ -113,7 +113,10 @@ BASE = Profile(
 DESKTOP = replace(
     BASE,
     name="desktop",
-    uv_adds=(*SINGLE_UV_ADDS, UvAdd(dev=False, pins=("PY_PYSIDE6",))),
+    uv_adds=(
+        SINGLE_UV_ADDS[0],
+        replace(SINGLE_UV_ADDS[1], pins=(*RUNTIME_PINS, "PY_PYSIDE6")),
+    ),
     files=(
         *SINGLE_SHARED_FILES,
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/ui/__init__.py"),
