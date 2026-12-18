@@ -54,6 +54,7 @@ class Profile:
     hooks: Literal["per_tool", "pre_push"]
     fresh_paths: tuple[str, ...]
     needs_node: bool
+    template_context: tuple[tuple[str, str], ...] = ()
 
 
 DEV_PINS = ("PY_RUFF", "PY_PYTEST", "PY_PYTEST_COV", "PY_PYRIGHT", "PY_PRE_COMMIT")
@@ -69,16 +70,17 @@ ENV_EXAMPLE = FileSpec("common/env.example", ".env.example")
 SINGLE_SHARED_FILES = (
     FileSpec("common/init.py", "src/__PACKAGE_NAME__/__init__.py"),
     FileSpec("base/test_smoke.py", "tests/test_smoke.py"),
+    FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
     FileSpec("base/editorconfig", ".editorconfig"),
+    FileSpec("base/gitattributes", ".gitattributes"),
     FileSpec("base/gitignore.append", ".gitignore", mode="append"),
     ENV_EXAMPLE,
     FileSpec("base/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("scripts/base/check.py", "scripts/check.py"),
     FileSpec("scripts/base/fix.py", "scripts/fix.py"),
+    FileSpec("base/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
 )
-"""Files the single-layout profiles (``base``, ``desktop``) write identically.
-
-The CI workflow is not shared: ``desktop`` installs ``libegl1`` first."""
+"""Files shared by single-layout profiles (``base``, ``desktop``)."""
 
 SINGLE_UV_ADDS = (
     UvAdd(dev=True, pins=DEV_PINS, message="Adding dev tooling..."),
@@ -92,16 +94,18 @@ BASE = Profile(
     uv_adds=SINGLE_UV_ADDS,
     files=(
         *SINGLE_SHARED_FILES,
-        FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
-        FileSpec("base/gitattributes", ".gitattributes"),
         FileSpec("base/README.md", "README.md"),
-        FileSpec("base/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
     npm_install=False,
     playwright=False,
     hooks="per_tool",
     fresh_paths=("pyproject.toml",),
     needs_node=False,
+    template_context=(
+        ("COVERAGE_EXTRA_OMIT", ""),
+        ("GITATTRIBUTES_EXTRA_LF", ""),
+        ("CI_EXTRA_STEPS", ""),
+    ),
 )
 
 # Ported from new-project.ps1, whose pyproject.toml also omits __main__.py from
@@ -109,11 +113,12 @@ BASE = Profile(
 DESKTOP = replace(
     BASE,
     name="desktop",
-    uv_adds=(*SINGLE_UV_ADDS, UvAdd(dev=False, pins=("PY_PYSIDE6",))),
+    uv_adds=(
+        SINGLE_UV_ADDS[0],
+        replace(SINGLE_UV_ADDS[1], pins=(*RUNTIME_PINS, "PY_PYSIDE6")),
+    ),
     files=(
         *SINGLE_SHARED_FILES,
-        FileSpec("desktop/pyproject.append.toml", "pyproject.toml", mode="append"),
-        FileSpec("desktop/gitattributes", ".gitattributes"),
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/ui/__init__.py"),
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/models/__init__.py"),
         FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/services/__init__.py"),
@@ -121,7 +126,17 @@ DESKTOP = replace(
         FileSpec("desktop/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
         FileSpec("desktop/test_desktop_smoke.py", "tests/test_desktop_smoke.py"),
         FileSpec("desktop/README.md", "README.md"),
-        FileSpec("desktop/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
+    ),
+    template_context=(
+        ("COVERAGE_EXTRA_OMIT", ',\n    "src/*/__main__.py"'),
+        ("GITATTRIBUTES_EXTRA_LF", "\n*.ps1 text eol=lf"),
+        (
+            "CI_EXTRA_STEPS",
+            "\n\n"
+            "      # PySide6 imports libEGL at load time, which ubuntu-latest does not ship.\n"
+            "      - name: Install system libraries\n"
+            "        run: sudo apt-get update && sudo apt-get install -y libegl1",
+        ),
     ),
 )
 
@@ -132,12 +147,14 @@ SPLIT_SHARED_FILES = (
     FileSpec("web/pyproject.append.toml", "backend/pyproject.toml", mode="append"),
     FileSpec("common/npmrc", "frontend/.npmrc"),
     FileSpec("common/tsconfig.json", "frontend/tsconfig.json"),
+    FileSpec("web/tsconfig.app.json", "frontend/tsconfig.app.json"),
     FileSpec("common/tsconfig.node.json", "frontend/tsconfig.node.json"),
     FileSpec("common/vite-env.d.ts", "frontend/src/vite-env.d.ts"),
     FileSpec("web/editorconfig", ".editorconfig"),
     FileSpec("web/gitattributes", ".gitattributes"),
     FileSpec("web/gitignore.append", ".gitignore", mode="append"),
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
+    FileSpec("web/README.md", "README.md"),
     ENV_EXAMPLE,
 )
 
@@ -158,7 +175,6 @@ WEB = Profile(
         FileSpec("web/test_health.py", "backend/tests/test_health.py"),
         FileSpec("web/package.json", "frontend/package.json"),
         FileSpec("web/index.html", "frontend/index.html"),
-        FileSpec("web/tsconfig.app.json", "frontend/tsconfig.app.json"),
         FileSpec("web/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("web/eslint.config.js", "frontend/eslint.config.js"),
         FileSpec("web/frontend_main.tsx", "frontend/src/main.tsx"),
@@ -168,7 +184,6 @@ WEB = Profile(
         FileSpec("web/style.css", "frontend/src/style.css"),
         FileSpec("scripts/web/check.py", "scripts/check.py"),
         FileSpec("scripts/web/fix.py", "scripts/fix.py"),
-        FileSpec("web/README.md", "README.md"),
         FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
     npm_install=True,
@@ -176,6 +191,10 @@ WEB = Profile(
     hooks="pre_push",
     fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    template_context=(
+        ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
+        ("README_EXTRA_SETUP", ""),
+    ),
 )
 
 GAME = Profile(
@@ -191,7 +210,6 @@ GAME = Profile(
         FileSpec("game/test_game_api.py", "backend/tests/test_game_api.py"),
         FileSpec("game/package.json", "frontend/package.json"),
         FileSpec("game/index.html", "frontend/index.html"),
-        FileSpec("game/tsconfig.app.json", "frontend/tsconfig.app.json"),
         FileSpec("game/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("game/eslint.config.js", "frontend/eslint.config.js"),
         FileSpec("game/frontend_main.ts", "frontend/src/main.ts"),
@@ -201,7 +219,6 @@ GAME = Profile(
         FileSpec("game/style.css", "frontend/src/style.css"),
         FileSpec("scripts/game/check.py", "scripts/check.py"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py"),
-        FileSpec("game/README.md", "README.md"),
         FileSpec("game/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
     npm_install=True,
@@ -209,6 +226,10 @@ GAME = Profile(
     hooks="pre_push",
     fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    template_context=(
+        ("TSCONFIG_JSX_OPTION", ""),
+        ("README_EXTRA_SETUP", "\n    npm --prefix frontend exec playwright install chromium"),
+    ),
 )
 
 PROFILES: dict[str, Profile] = {profile.name: profile for profile in (BASE, DESKTOP, WEB, GAME)}

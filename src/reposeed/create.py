@@ -27,8 +27,16 @@ _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
     "per_tool": (
         "Installing pre-commit and pre-push hooks...",
         (
-            ("uv", "run", "pre-commit", "install"),
-            ("uv", "run", "pre-commit", "install", "--hook-type", "pre-push"),
+            (
+                "uv",
+                "run",
+                "pre-commit",
+                "install",
+                "--hook-type",
+                "pre-commit",
+                "--hook-type",
+                "pre-push",
+            ),
         ),
     ),
     "pre_push": (
@@ -77,6 +85,7 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
         "TYPE_MODE": options.type_mode,
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
+    context.update(profile.template_context)
     return context
 
 
@@ -118,9 +127,15 @@ def _check_names(profile: Profile, project: str) -> None:
         )
 
 
-def _uv_add_command(add: UvAdd, versions: Mapping[str, str]) -> list[str]:
+def _uv_add_command(add: UvAdd, versions: Mapping[str, str], *, frozen: bool = False) -> list[str]:
     pins = [f"{PIN_PACKAGES[key]}=={_pin(versions, key)}" for key in add.pins]
-    return ["uv", "add", *(["--dev"] if add.dev else []), *pins]
+    return [
+        "uv",
+        "add",
+        *(["--frozen"] if frozen else []),
+        *(["--dev"] if add.dev else []),
+        *pins,
+    ]
 
 
 def _write_files(
@@ -226,10 +241,11 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
         tracker.sync()
         python_dir = _python_dir(profile, cwd)
-        for add in profile.uv_adds:
+        last_uv_add = len(profile.uv_adds) - 1
+        for index, add in enumerate(profile.uv_adds):
             if add.message:
                 _say(add.message)
-            runner.run(_uv_add_command(add, versions), python_dir)
+            runner.run(_uv_add_command(add, versions, frozen=index < last_uv_add), python_dir)
             tracker.sync()
 
         _write_files(profile, options, context, cwd, tracker)
