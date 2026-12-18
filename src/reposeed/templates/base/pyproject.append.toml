@@ -48,7 +48,7 @@ branch = true
 source = ["src"]
 omit = [
     ".venv/*",
-    "tests/*"
+    "tests/*"__COVERAGE_EXTRA_OMIT__
 ]
 
 [tool.coverage.report]
