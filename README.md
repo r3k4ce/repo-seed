@@ -310,10 +310,6 @@ REPOSEED_E2E_GAME=1 uv run pytest -m e2e     # real scaffolds of every profile
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 
-`new-project.ps1` remains in the repository only temporarily, as a reference
-that CI compares the `desktop` profile against. It is not an entry point; use
-`reposeed`.
-
 ## Non-goals
 
 RepoSeed seeds a clean baseline. It does not try to be a full app generator.

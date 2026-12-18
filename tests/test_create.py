@@ -662,3 +662,47 @@ def test_uv_add_defers_sync_and_merges_hooks(tmp_path: Path, name: str) -> None:
     assert len(hook_calls) == 1
     if name in ("base", "desktop"):
         assert hook_calls == [HOOKS_INSTALL]
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_workflow_has_readonly_permissions(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "\npermissions:\n  contents: read\n" in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_triggers_and_concurrency(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "on:\n  push:\n    branches: [main]\n  pull_request:\n" in ci
+    assert (
+        "concurrency:\n"
+        "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ) in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_job_layout(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if name in ("base", "desktop"):
+        assert "jobs:\n  check:\n" in ci
+        assert "  backend:\n" not in ci
+        assert "  frontend:\n" not in ci
+        return
+
+    assert "jobs:\n  backend:\n" in ci
+    assert "\n  frontend:\n    runs-on: ubuntu-latest\n" in ci
+    assert "  check:\n" not in ci
+    assert "needs:" not in ci
+    assert ci.count("- uses: actions/checkout@v6") == 2
+    assert (
+        "      - name: Install Python\n"
+        "        working-directory: backend\n"
+        "        run: uv python install\n"
+    ) in ci

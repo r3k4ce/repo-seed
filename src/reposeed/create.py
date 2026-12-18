@@ -84,6 +84,7 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
         "TYPE_MODE": options.type_mode,
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
+    context.update(profile.template_context)
     return context
 
 
