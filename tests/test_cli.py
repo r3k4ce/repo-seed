@@ -27,6 +27,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         no_github_actions=False,
         target=None,
         keep_on_error=False,
+        force=False,
     )
 
 
@@ -73,10 +74,11 @@ def test_parse_args_all_options() -> None:
             "--no-install-hooks",
             "--no-github-actions",
             "--keep-on-error",
+            "--force",
         ]
     )
     assert options == Options(
-        "demo", "3.13", "strict", "desktop", True, True, True, Path("my-app"), True
+        "demo", "3.13", "strict", "desktop", True, True, True, Path("my-app"), True, True
     )
 
 
@@ -117,6 +119,7 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "target" in out
     assert "--no-github-actions" in out
     assert "--keep-on-error" in out
+    assert "--force" in out
     assert "--profile {base,desktop,web,game}" in out
 
 
@@ -256,7 +259,8 @@ def test_main_maps_preflight_errors_without_incomplete_hint(
                 (
                     f"Partial files remain in {Path('/work/existing')} "
                     "(cleanup failed: [Errno 13] file locked). "
-                    f"Remove the created files inside {Path('/work/existing')} before retrying."
+                    f"Remove the created files inside {Path('/work/existing')} "
+                    "or run reposeed --force before retrying."
                 ),
             ],
         ),

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from reposeed.naming import package_name, project_name, ruff_target
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
+from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
 from reposeed.tools import CommandError, Runner, SetupError, require_node, require_uv
 from reposeed.versions import VersionsError, bundled_versions
 
@@ -34,8 +35,16 @@ _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
     "per_tool": (
         "Installing pre-commit and pre-push hooks...",
         (
-            ("uv", "run", "pre-commit", "install"),
-            ("uv", "run", "pre-commit", "install", "--hook-type", "pre-push"),
+            (
+                "uv",
+                "run",
+                "pre-commit",
+                "install",
+                "--hook-type",
+                "pre-commit",
+                "--hook-type",
+                "pre-push",
+            ),
         ),
     ),
     "pre_push": (
@@ -119,10 +128,11 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
         "TYPE_MODE": options.type_mode,
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
+    context.update(profile.template_context)
     return context
 
 
-def _check_folder(root: Path, home: Path) -> None:
+def _check_folder(root: Path, home: Path, *, force: bool = False) -> None:
     resolved_home = home.resolve()
     if root.resolve() == resolved_home:
         raise SetupError(
@@ -132,6 +142,13 @@ def _check_folder(root: Path, home: Path) -> None:
     if root.exists() or root.is_symlink():
         if not root.is_dir():
             raise SetupError(f"Target path exists and is not a directory: {root}")
+        if force:
+            return
+        if (root / MARKER_NAME).exists():
+            raise SetupError(
+                f"{MARKER_NAME} exists from an incomplete run. "
+                "Run reposeed --force to clean up and retry."
+            )
         entries = sorted(entry.name for entry in root.iterdir())
         if entries:
             sample = ", ".join(entries[:_MAX_SAMPLE_ENTRIES])
@@ -173,7 +190,7 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
     """Run all read-only validations before touching the filesystem."""
     profile = PROFILES[options.profile]
     root = _resolve_root(options, cwd)
-    _check_folder(root, home)
+    _check_folder(root, home, force=options.force)
     _check_names(profile, project_name(options.name))
 
     versions = bundled_versions()
@@ -198,19 +215,30 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
     )
 
 
-def _uv_add_command(add: UvAdd, versions: Mapping[str, str]) -> list[str]:
+def _uv_add_command(add: UvAdd, versions: Mapping[str, str], *, frozen: bool = False) -> list[str]:
     pins = [f"{PIN_PACKAGES[key]}=={_pin(versions, key)}" for key in add.pins]
-    return ["uv", "add", *(["--dev"] if add.dev else []), *pins]
+    return [
+        "uv",
+        "add",
+        *(["--frozen"] if frozen else []),
+        *(["--dev"] if add.dev else []),
+        *pins,
+    ]
 
 
 def _write_files(
-    profile: Profile, options: "Options", context: Mapping[str, str], root: Path
+    profile: Profile,
+    options: "Options",
+    context: Mapping[str, str],
+    root: Path,
+    tracker: RollbackTracker,
 ) -> None:
     for spec in profile.files:
         if spec.when == "github_actions" and options.no_github_actions:
             continue
         text = render(read_template(spec.template), context, source=spec.template)
         path = root / render(spec.dest, context, source=spec.dest)
+        tracker.backup(path)
         if spec.mode == "append":
             append_file(path, text)
         else:
@@ -328,6 +356,22 @@ def _done_message(options: "Options", root: Path, cwd: Path) -> str:
     return f"Done. Next: cd {display} && uv run scripts/check.py"
 
 
+def _backup_known_files(
+    profile: Profile,
+    options: "Options",
+    context: Mapping[str, str],
+    root: Path,
+    tracker: RollbackTracker,
+) -> None:
+    """Back up pre-existing files that ``uv init`` or ``_write_files`` may modify."""
+    for name in (".gitignore", "README.md", ".python-version"):
+        tracker.backup(root / name)
+    for spec in profile.files:
+        if spec.when == "github_actions" and options.no_github_actions:
+            continue
+        tracker.backup(root / render(spec.dest, context, source=spec.dest))
+
+
 def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     prepared = _preflight(options, runner, cwd, home)
     profile = prepared.profile
@@ -340,19 +384,32 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     if created_root:
         root.mkdir(parents=True, exist_ok=False)
 
+    tracker: RollbackTracker | None = None
     try:
         _say(prepared.header)
 
+        if options.force and not created_root:
+            cleanup_incomplete(root, profile.fresh_paths)
+
+        tracker = RollbackTracker(root)
+        tracker.start()
+        _backup_known_files(profile, options, context, root, tracker)
         _init_python(profile, options, context["PROJECT_NAME"], runner, root)
+        tracker.sync()
         python_dir = _python_dir(profile, root)
-        for add in profile.uv_adds:
+        last_uv_add = len(profile.uv_adds) - 1
+        for index, add in enumerate(profile.uv_adds):
             if add.message:
                 _say(add.message)
-            runner.run(_uv_add_command(add, versions), python_dir)
+            runner.run(_uv_add_command(add, versions, frozen=index < last_uv_add), python_dir)
+            tracker.sync()
 
-        _write_files(profile, options, context, root)
+        _write_files(profile, options, context, root, tracker)
+        tracker.sync()
         _install_frontend(profile, runner, root)
+        tracker.sync()
         _install_hooks(profile, options, runner, root)
+        tracker.sync()
     except (
         CommandError,
         KeyboardInterrupt,
@@ -364,7 +421,7 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.keep_on_error:
             cleanup_status: CleanupStatus = "kept"
             cleanup_error: OSError | None = None
-        else:
+        elif created_root:
             try:
                 _cleanup_target(root, created_dirs)
                 cleanup_status = "cleaned"
@@ -372,6 +429,16 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
             except OSError as exc:
                 cleanup_status = "failed"
                 cleanup_error = exc
+        elif tracker is not None:
+            if tracker.rollback():
+                cleanup_status = "cleaned"
+                cleanup_error = None
+            else:
+                cleanup_status = "failed"
+                cleanup_error = OSError("could not clean up all partial files")
+        else:
+            cleanup_status = "failed"
+            cleanup_error = OSError("could not clean up all partial files")
         raise ScaffoldError(
             error,
             root,
@@ -380,4 +447,5 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
             cleanup_error=cleanup_error,
         ) from error
 
+    tracker.commit()
     _say(f"\n{_done_message(options, root, cwd)}")

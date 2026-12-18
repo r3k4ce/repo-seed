@@ -26,6 +26,7 @@ class Options:
     no_github_actions: bool
     target: Path | None = None
     keep_on_error: bool = False
+    force: bool = False
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -72,6 +73,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep partial files if scaffolding fails.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Clean up leftover scaffold files and overwrite existing project paths.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
@@ -98,6 +104,7 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
         no_github_actions=namespace.no_github_actions,
         target=target,
         keep_on_error=namespace.keep_on_error,
+        force=namespace.force,
     )
 
 
@@ -128,7 +135,7 @@ def _recovery_message(
         )
     return (
         f"Partial files remain in {target} (cleanup failed: {cleanup_error}). "
-        f"Remove the created files inside {target} before retrying."
+        f"Remove the created files inside {target} or run reposeed --force before retrying."
     )
 
 

@@ -9,7 +9,7 @@
 *.yaml text eol=lf
 *.json text eol=lf
 *.md text eol=lf
-*.txt text eol=lf
+*.txt text eol=lf__GITATTRIBUTES_EXTRA_LF__
 *.sh text eol=lf
 *.sql text eol=lf
 *.html text eol=lf
