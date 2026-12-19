@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from reposeed.naming import package_name, project_name, ruff_target
+from reposeed.naming import (
+    DEFAULT_PROJECT_NAME,
+    DEFAULT_RUFF_TARGET,
+    normalize_project_name,
+    package_name,
+    parse_ruff_target,
+    project_name,
+)
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
 from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
@@ -18,8 +25,6 @@ from reposeed.versions import VersionsError, bundled_versions
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
-
-DONE = "Done. Next: uv run scripts/check.py"
 
 CleanupStatus = Literal["cleaned", "kept", "failed"]
 
@@ -92,6 +97,8 @@ class _Preflight:
     versions: Mapping[str, str]
     context: dict[str, str]
     header: str
+    used_default_name: bool
+    used_default_ruff_target: bool
 
 
 def _say(message: str) -> None:
@@ -109,14 +116,31 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     return versions[key]
 
 
+def _resolve_project_name(options: "Options") -> tuple[str, bool]:
+    normalized = normalize_project_name(options.name)
+    if normalized is not None:
+        return normalized, False
+    if not options.name_from_cwd:
+        raise SetupError(
+            f'"{options.name}" contains no ASCII letters or digits. '
+            "Pass --name with a valid project name."
+        )
+    return DEFAULT_PROJECT_NAME, True
+
+
 def _resolve_root(options: "Options", cwd: Path) -> Path:
     if options.target is None:
         return cwd
     return options.target if options.target.is_absolute() else cwd / options.target
 
 
-def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) -> dict[str, str]:
-    project = project_name(options.name)
+def _context(
+    profile: Profile,
+    options: "Options",
+    project: str,
+    ruff_target: str,
+    versions: Mapping[str, str],
+) -> dict[str, str]:
     package = package_name(project)
     context = {
         "PROFILE": profile.name,
@@ -124,7 +148,7 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
         "PACKAGE_NAME": package,
         "BACKEND_PACKAGE_NAME": f"{package}_{BACKEND}",
         "PYTHON_VERSION": options.python,
-        "RUFF_TARGET": ruff_target(options.python),
+        "RUFF_TARGET": ruff_target,
         "TYPE_MODE": options.type_mode,
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
@@ -191,7 +215,8 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
     profile = PROFILES[options.profile]
     root = _resolve_root(options, cwd)
     _check_folder(root, home, force=options.force)
-    _check_names(profile, project_name(options.name))
+    project, used_default_name = _resolve_project_name(options)
+    _check_names(profile, project)
 
     versions = bundled_versions()
     uv_min = _pin(versions, "UV_MIN")
@@ -204,7 +229,9 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
     if node_min is not None:
         require_node(runner, node_min, profile.name)
 
-    context = _context(profile, options, versions)
+    parsed_target = parse_ruff_target(options.python)
+    ruff_target = parsed_target or DEFAULT_RUFF_TARGET
+    context = _context(profile, options, project, ruff_target, versions)
     header = render(profile.header, context, source=f"{profile.name} header")
     return _Preflight(
         profile=profile,
@@ -212,6 +239,8 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
         versions=versions,
         context=context,
         header=header,
+        used_default_name=used_default_name,
+        used_default_ruff_target=parsed_target is None,
     )
 
 
@@ -246,7 +275,7 @@ def _write_files(
 
 
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
-    if options.no_install_hooks:
+    if options.no_git or options.no_install_hooks:
         return
     if not (root / ".git").is_dir():
         _warn("No .git directory found. Skipping hook installation.")
@@ -287,8 +316,10 @@ def _init_python(
 def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
     frontend = root / FRONTEND
     if profile.npm_install:
+        _say("Installing frontend dependencies...")
         runner.run(["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend)
     if profile.playwright:
+        _say("Installing Playwright Chromium...")
         runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
 
 
@@ -347,13 +378,27 @@ def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
         raise first_error
 
 
-def _done_message(options: "Options", root: Path, cwd: Path) -> str:
-    if options.target is None or root.resolve() == cwd.resolve():
-        return DONE
-    display = str(options.target)
-    if any(ch.isspace() for ch in display):
-        display = f'"{display}"'
-    return f"Done. Next: cd {display} && uv run scripts/check.py"
+def _done_message(
+    profile: Profile,
+    context: Mapping[str, str],
+    options: "Options",
+    root: Path,
+    cwd: Path,
+) -> str:
+    steps = [
+        render(step, context, source=f"{profile.name} next_steps") for step in profile.next_steps
+    ]
+    if options.target is not None and root.resolve() != cwd.resolve():
+        display = str(options.target)
+        if any(ch.isspace() for ch in display):
+            display = f'"{display}"'
+        if len(steps) == 1:
+            return f"Done. Next: cd {display} && {steps[0]}"
+        steps = [f"cd {display}", *steps]
+    elif len(steps) == 1:
+        return f"Done. Next: {steps[0]}"
+    lines = "\n".join(f"  {step}" for step in steps)
+    return f"Done. Next:\n{lines}"
 
 
 def _backup_known_files(
@@ -386,6 +431,16 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
 
     tracker: RollbackTracker | None = None
     try:
+        if prepared.used_default_name:
+            _warn(
+                f'Directory name "{options.name}" contains no ASCII letters or digits; '
+                f'using default project name "{context["PROJECT_NAME"]}".'
+            )
+        if prepared.used_default_ruff_target:
+            _warn(
+                f'Could not parse a major.minor version from --python "{options.python}"; '
+                f'using default Ruff target "{DEFAULT_RUFF_TARGET}".'
+            )
         _say(prepared.header)
 
         if options.force and not created_root:
@@ -448,4 +503,4 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         ) from error
 
     tracker.commit()
-    _say(f"\n{_done_message(options, root, cwd)}")
+    _say(f"\n{_done_message(profile, context, options, root, cwd)}")

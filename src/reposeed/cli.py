@@ -27,13 +27,34 @@ class Options:
     target: Path | None = None
     keep_on_error: bool = False
     force: bool = False
+    name_from_cwd: bool = False
+
+
+def _help_epilog() -> str:
+    width = max(len(name) for name in PROFILES)
+    profiles = "\n".join(
+        f"  {profile.name:<{width}}  {profile.summary}" for profile in PROFILES.values()
+    )
+    examples = "\n".join(
+        (
+            "  reposeed",
+            "  reposeed --name my-app",
+            "  reposeed --profile desktop",
+            "  reposeed --profile web",
+            "  reposeed --profile game --python 3.13 --type-mode strict",
+            "  reposeed --no-git --no-install-hooks --no-github-actions",
+        )
+    )
+    return f"profiles:\n{profiles}\n\nexamples:\n{examples}"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reposeed",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Seed a clean, checked, agent-ready repo into a target directory.",
+        epilog=_help_epilog(),
     )
     parser.add_argument(
         "target",
@@ -49,13 +70,13 @@ def _parser() -> argparse.ArgumentParser:
         "--type-mode",
         choices=TYPE_MODES,
         default="standard",
-        help="Pyright mode. Defaults to standard.",
+        help="Pyright type-checking strictness (from off to strict). Defaults to standard.",
     )
     parser.add_argument(
         "--profile",
         choices=tuple(PROFILES),
         default="base",
-        help="Scaffold profile. Defaults to base.",
+        help="Scaffold profile (see profiles below). Defaults to base.",
     )
     parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
     parser.add_argument(
@@ -105,6 +126,7 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
         target=target,
         keep_on_error=namespace.keep_on_error,
         force=namespace.force,
+        name_from_cwd=name is None,
     )
 
 

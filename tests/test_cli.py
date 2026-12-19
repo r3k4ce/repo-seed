@@ -28,6 +28,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         target=None,
         keep_on_error=False,
         force=False,
+        name_from_cwd=True,
     )
 
 
@@ -121,6 +122,14 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--keep-on-error" in out
     assert "--force" in out
     assert "--profile {base,desktop,web,game}" in out
+    assert "Pyright type-checking strictness (from off to strict)." in out
+    assert "profiles:" in out
+    for profile in PROFILES.values():
+        assert profile.name in out
+        assert profile.summary in out
+    assert "examples:" in out
+    assert "  reposeed --profile desktop" in out
+    assert "  reposeed --profile game --python 3.13 --type-mode strict" in out
 
 
 def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:

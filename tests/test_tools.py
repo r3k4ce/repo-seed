@@ -45,7 +45,9 @@ def test_extract_version() -> None:
 def test_require_uv_missing() -> None:
     with pytest.raises(SetupError) as info:
         require_uv(StubRunner({}), "0.5.0")
-    assert str(info.value) == "uv was not found on PATH. Install uv first, then rerun this script."
+    assert str(info.value) == (
+        "uv was not found on PATH. Install uv from https://docs.astral.sh/uv/, then rerun reposeed."
+    )
 
 
 def test_require_uv_unreadable_version() -> None:
@@ -68,13 +70,31 @@ def test_require_uv_ok() -> None:
     require_uv(StubRunner({"uv": "/bin/uv"}, {"uv": "uv 0.13.3 (abc)"}), "0.5.0")
 
 
-@pytest.mark.parametrize("tools", [{}, {"node": "/bin/node"}, {"npm": "/bin/npm"}])
-def test_require_node_missing(tools: dict[str, str]) -> None:
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        (
+            {},
+            "node and npm were not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+        (
+            {"node": "/bin/node"},
+            "npm was not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+        (
+            {"npm": "/bin/npm"},
+            "node was not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+    ],
+    ids=["both-missing", "npm-missing", "node-missing"],
+)
+def test_require_node_missing(tools: dict[str, str], expected: str) -> None:
     with pytest.raises(SetupError) as info:
         require_node(StubRunner(tools), "22.13.0", "web")
-    assert str(info.value) == (
-        "node and npm were not found on PATH. Install Node.js first, then rerun this script."
-    )
+    assert str(info.value) == expected
 
 
 def test_require_node_unreadable_version() -> None:

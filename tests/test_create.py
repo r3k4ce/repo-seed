@@ -99,7 +99,7 @@ def test_base_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     ]
     assert not (project / ".git").exists()
     captured = capsys.readouterr()
-    assert captured.err == NO_HOOKS
+    assert captured.err == ""
     assert "Installing" not in captured.out
     assert captured.out.endswith("Done. Next: uv run scripts/check.py\n")
 
@@ -250,6 +250,45 @@ def test_refuses_name_of_installed_package(
     assert runner.calls == []
 
 
+def test_refuses_explicit_name_without_alphanumerics(tmp_path: Path) -> None:
+    project_dir = _project(tmp_path)
+    runner = FakeRunner(project_dir)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, name="!!!"), runner, project_dir, tmp_path / "home")
+    assert str(info.value) == (
+        '"!!!" contains no ASCII letters or digits. Pass --name with a valid project name.'
+    )
+    assert runner.calls == []
+    assert list(project_dir.iterdir()) == []
+
+
+def test_warns_when_cwd_name_falls_back_to_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project_dir = _project(tmp_path)
+    _create(replace(BASE, name="!!!", name_from_cwd=True), project_dir)
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'Warning: Directory name "!!!" contains no ASCII letters or digits; '
+        'using default project name "python-project".\n'
+    )
+    assert "Creating Python project: python-project (python_project," in captured.out
+
+
+def test_warns_when_python_ruff_target_falls_back(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project_dir = _project(tmp_path)
+    _create(replace(BASE, python="latest"), project_dir)
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'Warning: Could not parse a major.minor version from --python "latest"; '
+        'using default Ruff target "py312".\n'
+    )
+    pyproject = (project_dir / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'target-version = "py312"' in pyproject
+
+
 def test_missing_uv(tmp_path: Path) -> None:
     project = _project(tmp_path)
     runner = FakeRunner(project, missing=["uv"])
@@ -283,9 +322,15 @@ def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating web project: demo-app (FastAPI backend, React TypeScript frontend)\n"
+        "Adding backend runtime dependencies...\n"
+        "Adding backend dev tooling...\n"
+        "Installing frontend dependencies...\n"
         "Installing pre-push hook...\n"
         "\n"
-        "Done. Next: uv run scripts/check.py\n"
+        "Done. Next:\n"
+        "  uv run scripts/check.py\n"
+        "  uv --directory backend run uvicorn demo_app_backend.main:app --reload\n"
+        "  npm --prefix frontend run dev\n"
     )
     assert captured.err == ""
 
@@ -302,7 +347,7 @@ def test_web_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "npm install --no-audit --legacy-peer-deps | frontend",
     ]
     assert not (project / ".git").exists()
-    assert capsys.readouterr().err == NO_HOOKS
+    assert capsys.readouterr().err == ""
 
 
 def test_web_missing_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -318,7 +363,7 @@ def test_web_missing_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
 def test_web_missing_node(tmp_path: Path) -> None:
     project = _project(tmp_path)
     runner = FakeRunner(project, missing=["node"])
-    with pytest.raises(SetupError, match="node and npm were not found on PATH"):
+    with pytest.raises(SetupError, match="node was not found on PATH"):
         create(WEB, runner, project, tmp_path / "home")
     assert runner.calls == ["uv --version | ."]
 
@@ -414,9 +459,16 @@ def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating game project: demo-app (FastAPI backend, Phaser game frontend)\n"
+        "Adding backend runtime dependencies...\n"
+        "Adding backend dev tooling...\n"
+        "Installing frontend dependencies...\n"
+        "Installing Playwright Chromium...\n"
         "Installing pre-push hook...\n"
         "\n"
-        "Done. Next: uv run scripts/check.py\n"
+        "Done. Next:\n"
+        "  uv run scripts/check.py\n"
+        "  uv --directory backend run uvicorn demo_app_backend.main:app --reload\n"
+        "  npm --prefix frontend run dev\n"
     )
     assert captured.err == ""
 
@@ -521,7 +573,9 @@ def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
         "Adding runtime dependencies...\n"
         "Installing pre-commit and pre-push hooks...\n"
         "\n"
-        "Done. Next: uv run scripts/check.py\n"
+        "Done. Next:\n"
+        "  uv run scripts/check.py\n"
+        "  uv run python -m demo_app\n"
     )
     assert captured.err == ""
 
@@ -619,7 +673,10 @@ def test_profile_data_is_complete(name: str) -> None:
     profile = PROFILES[name]
     versions = bundled_versions()
     assert profile.name == name
+    assert profile.summary
+    assert profile.next_steps
     for add in profile.uv_adds:
+        assert add.message
         for key in add.pins:
             assert key in PIN_PACKAGES
             assert key in versions

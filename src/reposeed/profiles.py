@@ -45,6 +45,7 @@ class Profile:
     """
 
     name: str
+    summary: str
     layout: Literal["single", "split"]
     header: str
     uv_adds: tuple[UvAdd, ...]
@@ -53,6 +54,7 @@ class Profile:
     playwright: bool
     hooks: Literal["per_tool", "pre_push"]
     needs_node: bool
+    next_steps: tuple[str, ...]
     fresh_paths: tuple[str, ...] = ()
     template_context: tuple[tuple[str, str], ...] = ()
 
@@ -89,6 +91,7 @@ SINGLE_UV_ADDS = (
 
 BASE = Profile(
     name="base",
+    summary="uv-managed Python package with a src/ layout, tests, checks, and CI.",
     layout="single",
     header=SINGLE_HEADER,
     uv_adds=SINGLE_UV_ADDS,
@@ -100,6 +103,7 @@ BASE = Profile(
     playwright=False,
     hooks="per_tool",
     needs_node=False,
+    next_steps=("uv run scripts/check.py",),
     fresh_paths=("pyproject.toml",),
     template_context=(
         ("COVERAGE_EXTRA_OMIT", ""),
@@ -113,6 +117,7 @@ BASE = Profile(
 DESKTOP = replace(
     BASE,
     name="desktop",
+    summary="base profile plus a PySide6 starter window under src/<package>/ui/.",
     uv_adds=(
         SINGLE_UV_ADDS[0],
         replace(SINGLE_UV_ADDS[1], pins=(*RUNTIME_PINS, "PY_PYSIDE6")),
@@ -138,6 +143,10 @@ DESKTOP = replace(
             "        run: sudo apt-get update && sudo apt-get install -y libegl1",
         ),
     ),
+    next_steps=(
+        "uv run scripts/check.py",
+        "uv run python -m __PACKAGE_NAME__",
+    ),
 )
 
 SPLIT_FRESH_PATHS = ("backend", "frontend", "package.json", "pyproject.toml")
@@ -160,14 +169,19 @@ SPLIT_SHARED_FILES = (
 
 WEB = Profile(
     name="web",
+    summary="FastAPI backend with a Vite + React + TypeScript frontend.",
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ "
         "(FastAPI backend, React TypeScript frontend)"
     ),
     uv_adds=(
-        UvAdd(dev=False, pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN")),
-        UvAdd(dev=True, pins=DEV_PINS),
+        UvAdd(
+            dev=False,
+            pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN"),
+            message="Adding backend runtime dependencies...",
+        ),
+        UvAdd(dev=True, pins=DEV_PINS, message="Adding backend dev tooling..."),
     ),
     files=(
         *SPLIT_SHARED_FILES,
@@ -190,6 +204,11 @@ WEB = Profile(
     playwright=False,
     hooks="pre_push",
     needs_node=True,
+    next_steps=(
+        "uv run scripts/check.py",
+        "uv --directory backend run uvicorn __BACKEND_PACKAGE_NAME__.main:app --reload",
+        "npm --prefix frontend run dev",
+    ),
     fresh_paths=SPLIT_FRESH_PATHS,
     template_context=(
         ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
@@ -199,6 +218,9 @@ WEB = Profile(
 
 GAME = Profile(
     name="game",
+    summary=(
+        "FastAPI backend with a Vite + TypeScript + Phaser frontend and a Playwright smoke test."
+    ),
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ (FastAPI backend, Phaser game frontend)"
@@ -225,6 +247,7 @@ GAME = Profile(
     playwright=True,
     hooks="pre_push",
     needs_node=True,
+    next_steps=WEB.next_steps,
     fresh_paths=SPLIT_FRESH_PATHS,
     template_context=(
         ("TSCONFIG_JSX_OPTION", ""),
