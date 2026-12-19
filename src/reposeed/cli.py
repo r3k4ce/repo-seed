@@ -24,13 +24,34 @@ class Options:
     no_git: bool
     no_install_hooks: bool
     no_github_actions: bool
+    name_from_cwd: bool = False
+
+
+def _help_epilog() -> str:
+    width = max(len(name) for name in PROFILES)
+    profiles = "\n".join(
+        f"  {profile.name:<{width}}  {profile.summary}" for profile in PROFILES.values()
+    )
+    examples = "\n".join(
+        (
+            "  reposeed",
+            "  reposeed --name my-app",
+            "  reposeed --profile desktop",
+            "  reposeed --profile web",
+            "  reposeed --profile game --python 3.13 --type-mode strict",
+            "  reposeed --no-git --no-install-hooks --no-github-actions",
+        )
+    )
+    return f"profiles:\n{profiles}\n\nexamples:\n{examples}"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reposeed",
         allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Seed a clean, checked, agent-ready repo from the current directory.",
+        epilog=_help_epilog(),
     )
     parser.add_argument("--name", help="Project name. Defaults to the current directory name.")
     parser.add_argument(
@@ -40,13 +61,13 @@ def _parser() -> argparse.ArgumentParser:
         "--type-mode",
         choices=TYPE_MODES,
         default="standard",
-        help="Pyright mode. Defaults to standard.",
+        help="Pyright type-checking strictness (from off to strict). Defaults to standard.",
     )
     parser.add_argument(
         "--profile",
         choices=tuple(PROFILES),
         default="base",
-        help="Scaffold profile. Defaults to base.",
+        help="Scaffold profile (see profiles below). Defaults to base.",
     )
     parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
     parser.add_argument(
@@ -74,6 +95,7 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
         no_git=namespace.no_git,
         no_install_hooks=namespace.no_install_hooks,
         no_github_actions=namespace.no_github_actions,
+        name_from_cwd=name is None,
     )
 
 

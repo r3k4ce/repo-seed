@@ -45,6 +45,7 @@ class Profile:
     """
 
     name: str
+    summary: str
     layout: Literal["single", "split"]
     header: str
     uv_adds: tuple[UvAdd, ...]
@@ -54,6 +55,7 @@ class Profile:
     hooks: Literal["per_tool", "pre_push"]
     fresh_paths: tuple[str, ...]
     needs_node: bool
+    next_steps: tuple[str, ...]
 
 
 DEV_PINS = ("PY_RUFF", "PY_PYTEST", "PY_PYTEST_COV", "PY_PYRIGHT", "PY_PRE_COMMIT")
@@ -87,6 +89,7 @@ SINGLE_UV_ADDS = (
 
 BASE = Profile(
     name="base",
+    summary="uv-managed Python package with a src/ layout, tests, checks, and CI.",
     layout="single",
     header=SINGLE_HEADER,
     uv_adds=SINGLE_UV_ADDS,
@@ -102,6 +105,7 @@ BASE = Profile(
     hooks="per_tool",
     fresh_paths=("pyproject.toml",),
     needs_node=False,
+    next_steps=("uv run scripts/check.py",),
 )
 
 # Ported from new-project.ps1, whose pyproject.toml also omits __main__.py from
@@ -109,7 +113,11 @@ BASE = Profile(
 DESKTOP = replace(
     BASE,
     name="desktop",
-    uv_adds=(*SINGLE_UV_ADDS, UvAdd(dev=False, pins=("PY_PYSIDE6",))),
+    summary="base profile plus a PySide6 starter window under src/<package>/ui/.",
+    uv_adds=(
+        *SINGLE_UV_ADDS,
+        UvAdd(dev=False, pins=("PY_PYSIDE6",), message="Adding PySide6..."),
+    ),
     files=(
         *SINGLE_SHARED_FILES,
         FileSpec("desktop/pyproject.append.toml", "pyproject.toml", mode="append"),
@@ -122,6 +130,10 @@ DESKTOP = replace(
         FileSpec("desktop/test_desktop_smoke.py", "tests/test_desktop_smoke.py"),
         FileSpec("desktop/README.md", "README.md"),
         FileSpec("desktop/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
+    ),
+    next_steps=(
+        "uv run scripts/check.py",
+        "uv run python -m __PACKAGE_NAME__",
     ),
 )
 
@@ -143,14 +155,19 @@ SPLIT_SHARED_FILES = (
 
 WEB = Profile(
     name="web",
+    summary="FastAPI backend with a Vite + React + TypeScript frontend.",
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ "
         "(FastAPI backend, React TypeScript frontend)"
     ),
     uv_adds=(
-        UvAdd(dev=False, pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN")),
-        UvAdd(dev=True, pins=DEV_PINS),
+        UvAdd(
+            dev=False,
+            pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN"),
+            message="Adding backend runtime dependencies...",
+        ),
+        UvAdd(dev=True, pins=DEV_PINS, message="Adding backend dev tooling..."),
     ),
     files=(
         *SPLIT_SHARED_FILES,
@@ -176,10 +193,18 @@ WEB = Profile(
     hooks="pre_push",
     fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    next_steps=(
+        "uv run scripts/check.py",
+        "uv --directory backend run uvicorn __BACKEND_PACKAGE_NAME__.main:app --reload",
+        "npm --prefix frontend run dev",
+    ),
 )
 
 GAME = Profile(
     name="game",
+    summary=(
+        "FastAPI backend with a Vite + TypeScript + Phaser frontend and a Playwright smoke test."
+    ),
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ (FastAPI backend, Phaser game frontend)"
@@ -209,6 +234,7 @@ GAME = Profile(
     hooks="pre_push",
     fresh_paths=SPLIT_FRESH_PATHS,
     needs_node=True,
+    next_steps=WEB.next_steps,
 )
 
 PROFILES: dict[str, Profile] = {profile.name: profile for profile in (BASE, DESKTOP, WEB, GAME)}

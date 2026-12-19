@@ -25,6 +25,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         no_git=False,
         no_install_hooks=False,
         no_github_actions=False,
+        name_from_cwd=True,
     )
 
 
@@ -82,6 +83,14 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "--no-github-actions" in out
     assert "--profile {base,desktop,web,game}" in out
+    assert "Pyright type-checking strictness (from off to strict)." in out
+    assert "profiles:" in out
+    for profile in PROFILES.values():
+        assert profile.name in out
+        assert profile.summary in out
+    assert "examples:" in out
+    assert "  reposeed --profile desktop" in out
+    assert "  reposeed --profile game --python 3.13 --type-mode strict" in out
 
 
 def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:

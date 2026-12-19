@@ -84,9 +84,15 @@ def extract_version(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+UV_INSTALL_URL = "https://docs.astral.sh/uv/"
+NODE_INSTALL_URL = "https://nodejs.org/"
+
+
 def require_uv(runner: Runner, minimum: str) -> None:
     if runner.which("uv") is None:
-        raise SetupError("uv was not found on PATH. Install uv first, then rerun this script.")
+        raise SetupError(
+            f"uv was not found on PATH. Install uv from {UV_INSTALL_URL}, then rerun reposeed."
+        )
     actual = extract_version(runner.output(["uv", "--version"]))
     if actual is None:
         raise SetupError("Could not read the uv version from 'uv --version'.")
@@ -98,9 +104,12 @@ def require_uv(runner: Runner, minimum: str) -> None:
 
 
 def require_node(runner: Runner, minimum: str, profile: str) -> None:
-    if runner.which("node") is None or runner.which("npm") is None:
+    missing = [tool for tool in ("node", "npm") if runner.which(tool) is None]
+    if missing:
+        subject = "node and npm were" if len(missing) == 2 else f"{missing[0]} was"
         raise SetupError(
-            "node and npm were not found on PATH. Install Node.js first, then rerun this script."
+            f"{subject} not found on PATH. "
+            f"Install Node.js from {NODE_INSTALL_URL}, then rerun reposeed."
         )
     actual = extract_version(runner.output(["node", "--version"]))
     if actual is None:

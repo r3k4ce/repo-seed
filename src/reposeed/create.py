@@ -6,7 +6,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from reposeed.naming import package_name, project_name, ruff_target
+from reposeed.naming import (
+    DEFAULT_PROJECT_NAME,
+    DEFAULT_RUFF_TARGET,
+    normalize_project_name,
+    package_name,
+    parse_ruff_target,
+    project_name,
+)
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import append_file, read_template, render, write_file
 from reposeed.tools import Runner, SetupError, require_node, require_uv
@@ -14,8 +21,6 @@ from reposeed.versions import VersionsError, bundled_versions
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
-
-DONE = "Done. Next: uv run scripts/check.py"
 
 # Folders of the split layout, relative to the project root.
 BACKEND = "backend"
@@ -63,8 +68,32 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     return versions[key]
 
 
-def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) -> dict[str, str]:
-    project = project_name(options.name)
+def _resolve_project_name(options: "Options") -> tuple[str, bool]:
+    normalized = normalize_project_name(options.name)
+    if normalized is not None:
+        return normalized, False
+    if not options.name_from_cwd:
+        raise SetupError(
+            f'"{options.name}" contains no ASCII letters or digits. '
+            "Pass --name with a valid project name."
+        )
+    return DEFAULT_PROJECT_NAME, True
+
+
+def _resolve_ruff_target(python: str) -> str:
+    target = parse_ruff_target(python)
+    if target is not None:
+        return target
+    _warn(
+        f'Could not parse a major.minor version from --python "{python}"; '
+        f'using default Ruff target "{DEFAULT_RUFF_TARGET}".'
+    )
+    return DEFAULT_RUFF_TARGET
+
+
+def _context(
+    profile: Profile, options: "Options", project: str, versions: Mapping[str, str]
+) -> dict[str, str]:
     package = package_name(project)
     context = {
         "PROFILE": profile.name,
@@ -72,7 +101,7 @@ def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) 
         "PACKAGE_NAME": package,
         "BACKEND_PACKAGE_NAME": f"{package}_{BACKEND}",
         "PYTHON_VERSION": options.python,
-        "RUFF_TARGET": ruff_target(options.python),
+        "RUFF_TARGET": _resolve_ruff_target(options.python),
         "TYPE_MODE": options.type_mode,
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
@@ -130,7 +159,7 @@ def _write_files(
 
 
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
-    if options.no_install_hooks:
+    if options.no_git or options.no_install_hooks:
         return
     if not (root / ".git").is_dir():
         _warn("No .git directory found. Skipping hook installation.")
@@ -169,22 +198,40 @@ def _init_python(
 def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
     frontend = root / FRONTEND
     if profile.npm_install:
+        _say("Installing frontend dependencies...")
         runner.run(["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend)
     if profile.playwright:
+        _say("Installing Playwright Chromium...")
         runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
+
+
+def _done_message(profile: Profile, context: Mapping[str, str]) -> str:
+    steps = [
+        render(step, context, source=f"{profile.name} next_steps") for step in profile.next_steps
+    ]
+    if len(steps) == 1:
+        return f"Done. Next: {steps[0]}"
+    lines = "\n".join(f"  {step}" for step in steps)
+    return f"Done. Next:\n{lines}"
 
 
 def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     profile = PROFILES[options.profile]
     _check_folder(profile, cwd, home)
-    _check_names(profile, project_name(options.name))
+    project, used_default_name = _resolve_project_name(options)
+    _check_names(profile, project)
 
     versions = bundled_versions()
     require_uv(runner, _pin(versions, "UV_MIN"))
     if profile.needs_node:
         require_node(runner, _pin(versions, "NODE_MIN"), profile.name)
 
-    context = _context(profile, options, versions)
+    if used_default_name:
+        _warn(
+            f'Directory name "{options.name}" contains no ASCII letters or digits; '
+            f'using default project name "{project}".'
+        )
+    context = _context(profile, options, project, versions)
     _say(render(profile.header, context, source=f"{profile.name} header"))
 
     _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
@@ -197,4 +244,4 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     _write_files(profile, options, context, cwd)
     _install_frontend(profile, runner, cwd)
     _install_hooks(profile, options, runner, cwd)
-    _say(f"\n{DONE}")
+    _say(f"\n{_done_message(profile, context)}")
