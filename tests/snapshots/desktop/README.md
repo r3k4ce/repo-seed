@@ -4,6 +4,10 @@
 
     uv sync --dev
 
+On Ubuntu/Debian Linux, install libegl1 for PySide6 first:
+
+    sudo apt-get update && sudo apt-get install -y libegl1
+
 Copy .env.example to .env only when real secrets are needed. Never commit .env.
 
 Dependencies are pinned to exact versions. To upgrade one, change its version

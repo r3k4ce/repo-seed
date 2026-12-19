@@ -17,6 +17,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python
+        working-directory: backend
         run: uv python install
 
       - name: Install backend dependencies

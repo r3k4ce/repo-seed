@@ -15,11 +15,11 @@ from tests.fakes import fake_bin, scaffold
 
 ROOT = Path(__file__).resolve().parent.parent
 
-DELIBERATE_DESKTOP_CHANGES = frozenset({".github/workflows/ci.yml"})
+DELIBERATE_DESKTOP_CHANGES = frozenset({".github/workflows/ci.yml", "README.md"})
 """Paths where the desktop profile intentionally departs from new-project.ps1.
 
-The spec's deliberate change "install libegl1 in generated desktop CI" adds a step
-to ``.github/workflows/ci.yml``. Nothing else may differ."""
+The desktop profile installs ``libegl1`` in ``.github/workflows/ci.yml`` and
+documents that Linux prerequisite in ``README.md``. Nothing else may differ."""
 
 DELIBERATE_COMMAND_CHANGE = " --no-workspace"
 """Flag the Python scaffolder passes to ``uv init`` and new-project.ps1 does not.

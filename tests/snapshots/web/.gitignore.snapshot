@@ -13,6 +13,9 @@ __pycache__/
 # Frontend
 node_modules/
 dist/
+coverage/
+test-results/
+playwright-report/
 
 # Tool caches
 .pytest_cache/

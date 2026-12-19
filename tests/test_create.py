@@ -536,6 +536,12 @@ def test_desktop_files(tmp_path: Path) -> None:
         **base,
         "README.md": base["README.md"]
         .replace(
+            "    uv sync --dev\n",
+            "    uv sync --dev\n\n"
+            "On Ubuntu/Debian Linux, install libegl1 for PySide6 first:\n\n"
+            "    sudo apt-get update && sudo apt-get install -y libegl1\n",
+        )
+        .replace(
             "Tests live in tests/.",
             "UI code lives in src/demo_app/ui/. Tests live in tests/.",
         )

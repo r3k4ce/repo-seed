@@ -41,6 +41,8 @@ def test_scaffold_checks_pass(profile: str, tmp_path: Path) -> None:
         pytest.skip("set REPOSEED_E2E_GAME=1 to run the game e2e")
     uv = shutil.which("uv")
     assert uv is not None, "uv is not on PATH"
+    git = shutil.which("git")
+    assert git is not None, "git is not on PATH"
     name = f"{profile}-demo"
     project = tmp_path / name
     project.mkdir()
@@ -55,9 +57,25 @@ def test_scaffold_checks_pass(profile: str, tmp_path: Path) -> None:
             profile,
             "--name",
             name,
-            "--no-git",
             "--no-install-hooks",
             "--no-github-actions",
+        ],
+        project,
+        env,
+    )
+    _run([git, "add", "-A"], project, env)
+    _run(
+        [
+            git,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Initial scaffold",
         ],
         project,
         env,
@@ -65,3 +83,13 @@ def test_scaffold_checks_pass(profile: str, tmp_path: Path) -> None:
     for script in ("scripts/check.py", "scripts/fix.py", "scripts/check.py"):
         _run([uv, "run", script], project, env)
     _run([uv, "run", "../scripts/check.py"], project / SUBFOLDER[profile], env)
+
+    status = subprocess.run(
+        [git, "status", "--porcelain"],
+        cwd=project,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout == "", f"dirty working tree after checks:\n{status.stdout}"
