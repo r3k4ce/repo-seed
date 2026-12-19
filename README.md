@@ -81,17 +81,15 @@ The commands are the same on Linux and Windows:
 # 1. Install the reposeed command from GitHub
 uv tool install git+https://github.com/r3k4ce/repo-seed
 
-# 2. Create an empty project folder and enter it
-mkdir my-app
+# 2. Scaffold a new project directory
+reposeed my-app
+
+# 3. Enter it and run the generated checks
 cd my-app
-
-# 3. Run the scaffolder
-reposeed
-
-# 4. Run the generated checks
 uv run scripts/check.py
 ```
 
+You can also create an empty folder yourself, `cd` into it, and run `reposeed` with no arguments.
 Defaults to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
 
 ## Demo
@@ -188,26 +186,29 @@ and `~/.local/share/reposeed`. On Windows, delete
 
 ### Run
 
-Run `reposeed` from the empty project folder:
+Run `reposeed` with a target folder path, or with no path inside an empty folder:
 
 ```bash
+reposeed my-app
 reposeed
-reposeed --name my-app
-reposeed --profile desktop
-reposeed --profile web
-reposeed --profile game --python 3.13 --type-mode strict
-reposeed --no-git --no-install-hooks --no-github-actions
+reposeed my-app --profile desktop
+reposeed --name custom-name --profile web
+reposeed my-game --profile game --python 3.13 --type-mode strict
+reposeed my-app --no-git --no-install-hooks --no-github-actions
 ```
 
-Options (the same on every OS):
+Arguments and options (the same on every OS):
 
-* `--name`: project name. Defaults to the current directory name.
+* `target` (optional positional): target project directory. Defaults to the current directory.
+* `--name`: project name. Defaults to the target directory name.
 * `--python`: Python version for `uv init`. Defaults to `3.12`.
 * `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `standard`.
 * `--profile`: scaffold profile: `base`, `desktop`, `web`, or `game`. Defaults to `base`.
 * `--no-git`: skip git initialization.
 * `--no-install-hooks`: skip pre-commit and pre-push hook installation.
 * `--no-github-actions`: skip GitHub Actions workflow generation.
+* `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
+* `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths.
 * `--version`: print the RepoSeed version.
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are
@@ -309,10 +310,6 @@ uv run pytest                                # unit, snapshot and wheel tests
 REPOSEED_E2E_GAME=1 uv run pytest -m e2e     # real scaffolds of every profile
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
-
-`new-project.ps1` remains in the repository only temporarily, as a reference
-that CI compares the `desktop` profile against. It is not an entry point; use
-`reposeed`.
 
 ## Non-goals
 

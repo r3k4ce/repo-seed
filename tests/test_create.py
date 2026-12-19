@@ -1,14 +1,20 @@
+import json
+import os
+import stat
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import reposeed.create
+import reposeed.rollback
 from reposeed.cli import Options
-from reposeed.create import create
+from reposeed.create import ScaffoldError, create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import read_template
-from reposeed.tools import SetupError
+from reposeed.rollback import MARKER_NAME
+from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -30,14 +36,17 @@ def pin(key: str) -> str:
     return f"{PIN_PACKAGES[key]}=={VERSIONS[key]}"
 
 
-DEV_ADD = (
-    f"uv add --dev {pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
-    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')} | ."
+DEV_PINS_ARGS = (
+    f"{pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
+    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')}"
 )
+DEV_ADD = f"uv add --frozen --dev {DEV_PINS_ARGS} | ."
+WEB_DEV_ADD = f"uv add --dev {DEV_PINS_ARGS} | backend"
 RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} | ."
 WEB_RUNTIME_ADD = (
-    f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
+    f"uv add --frozen {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
 )
+HOOKS_INSTALL = "uv run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
 NO_HOOKS = "Warning: No .git directory found. Skipping hook installation.\n"
 
 
@@ -60,8 +69,7 @@ def test_base_calls(tmp_path: Path) -> None:
         "uv init --package --no-workspace --name demo-app --python 3.12 | .",
         DEV_ADD,
         RUNTIME_ADD,
-        "uv run pre-commit install | .",
-        "uv run pre-commit install --hook-type pre-push | .",
+        HOOKS_INSTALL,
     ]
 
 
@@ -172,14 +180,14 @@ def test_refuses_home(tmp_path: Path) -> None:
 
 def test_refuses_existing_pyproject(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    (project / "pyproject.toml").write_text("", encoding="utf-8")
+    (project / "pyproject.toml").write_text("existing", encoding="utf-8")
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(BASE, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        "pyproject.toml already exists. Run this only in a fresh project directory."
-    )
+    assert "Target directory is not empty (pyproject.toml)." in str(info.value)
+    assert "reposeed my-app" in str(info.value)
     assert runner.calls == []
+    assert (project / "pyproject.toml").read_text(encoding="utf-8") == "existing"
 
 
 @pytest.mark.parametrize(
@@ -296,10 +304,10 @@ WEB_INIT = (
 WEB_CALLS = [
     "uv --version | .",
     "node --version | .",
-    "git init | .",
     WEB_INIT,
+    "git init | .",
     WEB_RUNTIME_ADD,
-    DEV_ADD.replace("| .", "| backend"),
+    WEB_DEV_ADD,
     "npm install --no-audit --legacy-peer-deps | frontend",
     "uv --project backend run pre-commit install --hook-type pre-push | .",
 ]
@@ -335,7 +343,7 @@ def test_web_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "node --version | .",
         WEB_INIT,
         WEB_RUNTIME_ADD,
-        DEV_ADD.replace("| .", "| backend"),
+        WEB_DEV_ADD,
         "npm install --no-audit --legacy-peer-deps | frontend",
     ]
     assert not (project / ".git").exists()
@@ -537,7 +545,7 @@ def test_game_files(tmp_path: Path) -> None:
 
 
 DESKTOP = replace(BASE, profile="desktop")
-PYSIDE6_ADD = f"uv add {pin('PY_PYSIDE6')} | ."
+DESKTOP_RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_PYSIDE6')} | ."
 DESKTOP_PATHS = [
     "src/demo_app/__main__.py",
     "src/demo_app/models/__init__.py",
@@ -552,7 +560,7 @@ def test_desktop_calls(tmp_path: Path) -> None:
     base = _create(BASE, _project(tmp_path / "base")).calls
     desktop = _create(DESKTOP, _project(tmp_path / "desktop")).calls
     runtime = base.index(RUNTIME_ADD)
-    assert desktop == [*base[: runtime + 1], PYSIDE6_ADD, *base[runtime + 1 :]]
+    assert desktop == [*base[:runtime], DESKTOP_RUNTIME_ADD, *base[runtime + 1 :]]
 
 
 def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -563,7 +571,6 @@ def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
         "(demo_app, Python 3.12, pyright standard, profile desktop)\n"
         "Adding dev tooling...\n"
         "Adding runtime dependencies...\n"
-        "Adding PySide6...\n"
         "Installing pre-commit and pre-push hooks...\n"
         "\n"
         "Done. Next:\n"
@@ -647,9 +654,7 @@ def test_web_refuses_existing_path(tmp_path: Path, path: str) -> None:
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(WEB, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        f"{path} already exists. Run this only in a fresh project directory."
-    )
+    assert f"Target directory is not empty ({path})." in str(info.value)
     assert runner.calls == []
 
 
@@ -702,3 +707,571 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+def test_target_directory_mode_creates_folder_and_prints_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+    assert (target / "src/my_app/__init__.py").is_file()
+    captured = capsys.readouterr()
+    assert captured.out.endswith("\nDone. Next: cd my-app && uv run scripts/check.py\n")
+
+
+def test_target_directory_with_spaces_quotes_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "My App"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="My App", target=Path("My App"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    captured = capsys.readouterr()
+    assert captured.out.endswith('\nDone. Next: cd "My App" && uv run scripts/check.py\n')
+
+
+def test_dot_target_uses_standard_done_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = FakeRunner(project)
+    create(replace(BASE, target=Path(".")), runner, project, tmp_path / "home")
+    assert capsys.readouterr().out.endswith("\nDone. Next: uv run scripts/check.py\n")
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+@pytest.mark.parametrize(
+    ("existing_rel", "expected_entry"),
+    [
+        ("README.md", "README.md"),
+        (".editorconfig", ".editorconfig"),
+        (".github/workflows/ci.yml", ".github"),
+        ("src/existing.py", "src"),
+    ],
+)
+def test_refuses_non_empty_folder_for_all_profiles(
+    tmp_path: Path, profile: str, existing_rel: str, expected_entry: str
+) -> None:
+    project = _project(tmp_path)
+    existing = project / existing_rel
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("keep me", encoding="utf-8")
+
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert expected_entry in str(info.value)
+    assert "reposeed my-app" in str(info.value)
+    assert runner.calls == []
+    assert existing.read_text(encoding="utf-8") == "keep me"
+
+
+def test_refuses_non_empty_folder_truncates_sample_entries(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    for idx in range(7):
+        (project / f"file{idx}.txt").write_text("x", encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert "file0.txt, file1.txt, file2.txt, file3.txt, file4.txt (+2 more)" in str(info.value)
+
+
+def test_refuses_existing_file_as_target_or_parent(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    blocker = workspace / "not-a-dir"
+    blocker.write_text("data", encoding="utf-8")
+
+    runner = FakeRunner(blocker)
+    with pytest.raises(SetupError, match="not a directory"):
+        create(replace(BASE, target=Path("not-a-dir")), runner, workspace, tmp_path / "home")
+    with pytest.raises(SetupError, match="Parent path is not a directory"):
+        create(replace(BASE, target=Path("not-a-dir/sub")), runner, workspace, tmp_path / "home")
+    assert blocker.read_text(encoding="utf-8") == "data"
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+@pytest.mark.parametrize("keep_on_error", [False, True])
+def test_split_profile_failed_uv_init_leaves_no_git_dir(
+    tmp_path: Path, profile: str, keep_on_error: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingUvInitRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "init"]:
+                raise CommandError(command, 2)
+            super().run(command, cwd)
+
+    runner = FailingUvInitRunner(target)
+    options = replace(
+        BASE, name="my-app", profile=profile, target=Path("my-app"), keep_on_error=keep_on_error
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert isinstance(info.value.cause, CommandError)
+    assert not any(call.startswith("git init") for call in runner.calls)
+    assert not (target / ".git").exists()
+    if keep_on_error:
+        assert target.is_dir()
+        assert info.value.cleanup_status == "kept"
+    else:
+        assert not target.exists()
+        assert info.value.cleanup_status == "cleaned"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add", "ruff"], 7),
+        KeyboardInterrupt(),
+        PermissionError(13, "disk full"),
+    ],
+    ids=["command-error", "interrupt", "oserror"],
+)
+def test_cleanup_removes_newly_created_target_including_readonly_git_files(
+    tmp_path: Path, error: BaseException
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "nested" / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                # Simulate Windows-style read-only git object created during uv init.
+                obj = cwd / ".git" / "objects" / "readonly"
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_text("blob", encoding="utf-8")
+                obj.chmod(stat.S_IREAD)
+                raise error
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("nested/my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cause is error
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "cleaned"
+    assert not target.exists()
+    assert not (workspace / "nested").exists()
+
+
+def test_keep_on_error_preserves_newly_created_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 3)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"), keep_on_error=True)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cleanup_status == "kept"
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+
+
+def test_cleanup_in_existing_empty_folder_keeps_folder_removes_created_entries(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 5)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+
+    assert info.value.created_root is False
+    assert info.value.cleanup_status == "cleaned"
+    assert project.is_dir()
+    assert list(project.iterdir()) == []
+
+
+def test_cleanup_failure_reports_failed_status_and_exact_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 4)
+            super().run(command, cwd)
+
+    def locked_remove(_path: Path) -> None:
+        raise PermissionError(13, "file is in use")
+
+    monkeypatch.setattr(reposeed.create, "_remove_tree", locked_remove)
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.target == target
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "failed"
+    assert isinstance(info.value.cleanup_error, PermissionError)
+    assert target.is_dir()
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
+    """Snapshot every file (bytes) and directory (None) below ``root`` including dotfiles."""
+    result: dict[str, bytes | None] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            rel = (base / name).relative_to(root).as_posix()
+            result[rel] = None
+        for name in filenames:
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            result[rel] = path.read_bytes()
+    return result
+
+
+class FailingRunner(FakeRunner):
+    """FakeRunner that injects an error on a matching command prefix."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        fail_on: tuple[str, ...],
+        error: BaseException,
+        create_before_fail: bool = False,
+        readonly_git: bool = False,
+    ) -> None:
+        super().__init__(root)
+        self.fail_on = fail_on
+        self.error = error
+        self.create_before_fail = create_before_fail
+        self.readonly_git = readonly_git
+
+    def run(self, command: Sequence[str], cwd: Path) -> None:
+        if tuple(command[: len(self.fail_on)]) == self.fail_on:
+            if self.create_before_fail:
+                (cwd / ".partial-artifact").write_text("partial\n", encoding="utf-8")
+            raise self.error
+        super().run(command, cwd)
+        if self.readonly_git and (self.root / ".git").is_dir():
+            pack_dir = self.root / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            pack_file = pack_dir / "pack-test.idx"
+            pack_file.write_bytes(b"readonly-git-object")
+            os.chmod(pack_file, stat.S_IREAD)
+
+
+@pytest.mark.parametrize("profile", ["base", "desktop", "web", "game"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add"], 2),
+        KeyboardInterrupt(),
+        PermissionError(13, "Permission denied"),
+    ],
+    ids=["command", "interrupt", "oserror"],
+)
+def test_rollback_restores_empty_folder_across_profiles(
+    tmp_path: Path, profile: str, error: BaseException
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=error, create_before_fail=True)
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, type(error))
+    assert info.value.cleanup_status == "cleaned"
+    assert _snapshot_tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("profile", "fail_on"),
+    [
+        ("base", ("uv", "init")),
+        ("base", ("uv", "add")),
+        ("base", ("uv", "run", "pre-commit")),
+        ("web", ("git", "init")),
+        ("web", ("npm", "install")),
+        ("game", ("npm", "exec", "playwright")),
+        ("game", ("uv", "--project", "backend", "run", "pre-commit")),
+    ],
+)
+def test_rollback_at_every_command_step(
+    tmp_path: Path, profile: str, fail_on: tuple[str, ...]
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=fail_on,
+        error=CommandError(list(fail_on), 3),
+        create_before_fail=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 3
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (project / ".gitignore").write_text("custom.log\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    real_write = reposeed.create.write_file
+    calls = 0
+
+    def flaky_write(path: Path, text: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("disk full")
+        real_write(path, text)
+
+    monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
+    runner = FakeRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, force=True), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, OSError)
+    assert "disk full" in str(info.value.cause)
+    assert _snapshot_tree(project) == before
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_rollback_preserves_preexisting_files_and_gitignore(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# user rules\nsecret.env\n", encoding="utf-8")
+    (project / "notes").mkdir()
+    (project / "notes" / "todo.txt").write_text("keep me\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    fail_on = ("uv", "run", "pre-commit") if profile == "base" else ("npm", "install")
+    runner = FailingRunner(project, fail_on=fail_on, error=CommandError(list(fail_on), 1))
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile, force=True), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+
+    assert _snapshot_tree(project) == before
+
+
+def test_retry_succeeds_immediately_after_failed_run(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    failing = FailingRunner(
+        project,
+        fail_on=("npm", "install"),
+        error=CommandError(["npm", "install"], 1),
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(WEB, force=True), failing, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend").exists()
+    assert not (project / "frontend").exists()
+
+    # Retry succeeds with --force while preserving pre-existing unrelated files.
+    _create(replace(WEB, force=True), project)
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_rollback_removes_readonly_git_files(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=("uv", "add"),
+        error=CommandError(["uv", "add"], 1),
+        readonly_git=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert _snapshot_tree(project) == before
+
+
+def test_marker_removed_on_success(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(BASE, project)
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_refuses_incomplete_marker_without_force(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / MARKER_NAME).write_text('{"created": []}\n', encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert MARKER_NAME in str(info.value)
+    assert "--force" in str(info.value)
+    assert runner.calls == []
+
+
+def test_force_recovers_from_fresh_paths_and_incomplete_marker(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("stale\n", encoding="utf-8")
+    (project / "leftover_dir").mkdir()
+    (project / "leftover_dir" / "partial.txt").write_text("stale\n", encoding="utf-8")
+    (project / MARKER_NAME).write_text(
+        json.dumps({"created": ["leftover_dir", "leftover_dir/partial.txt"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    _create(replace(BASE, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "leftover_dir").exists()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert (
+        (project / "pyproject.toml")
+        .read_text(encoding="utf-8")
+        .startswith('[project]\nname = "demo-app"\n')
+    )
+
+
+def test_force_handles_corrupt_marker_and_split_fresh_paths(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "backend").mkdir()
+    (project / "backend" / "stale.py").write_text("old\n", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / MARKER_NAME).write_text("not-valid-json", encoding="utf-8")
+
+    _create(replace(WEB, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend" / "stale.py").exists()
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+
+
+def test_force_still_refuses_home(tmp_path: Path) -> None:
+    runner = FakeRunner(tmp_path)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, force=True), runner, tmp_path, tmp_path)
+    assert str(info.value) == (
+        f"Refusing to scaffold directly in HOME: {tmp_path.resolve()}. "
+        "Create and enter a project directory first."
+    )
+    assert runner.calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rollback_failure_leaves_marker_and_preserves_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    real_remove = reposeed.rollback._remove_entry
+
+    def locked_remove(path: Path) -> None:
+        if path.name == "pyproject.toml":
+            raise PermissionError(13, "file is locked")
+        real_remove(path)
+
+    monkeypatch.setattr(reposeed.rollback, "_remove_entry", locked_remove)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=CommandError(["uv", "add"], 9))
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 9
+    assert info.value.cleanup_status == "failed"
+    assert (project / MARKER_NAME).is_file()
+    assert (project / "pyproject.toml").is_file()
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_uv_add_defers_sync_and_merges_hooks(tmp_path: Path, name: str) -> None:
+    runner = _create(replace(BASE, profile=name), _project(tmp_path))
+    uv_adds = [call for call in runner.calls if call.startswith("uv add ")]
+    assert len(uv_adds) == 2
+    assert all(" --frozen " in call for call in uv_adds[:-1])
+    assert " --frozen " not in uv_adds[-1]
+    if name == "desktop":
+        assert pin("PY_PYTHON_DOTENV") in uv_adds[-1]
+        assert pin("PY_PYSIDE6") in uv_adds[-1]
+    hook_calls = [call for call in runner.calls if "pre-commit install" in call]
+    assert len(hook_calls) == 1
+    if name in ("base", "desktop"):
+        assert hook_calls == [HOOKS_INSTALL]
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_workflow_has_readonly_permissions(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "\npermissions:\n  contents: read\n" in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_triggers_and_concurrency(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "on:\n  push:\n    branches: [main]\n  pull_request:\n" in ci
+    assert (
+        "concurrency:\n"
+        "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ) in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_job_layout(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if name in ("base", "desktop"):
+        assert "jobs:\n  check:\n" in ci
+        assert "  backend:\n" not in ci
+        assert "  frontend:\n" not in ci
+        return
+
+    assert "jobs:\n  backend:\n" in ci
+    assert "\n  frontend:\n    runs-on: ubuntu-latest\n" in ci
+    assert "  check:\n" not in ci
+    assert "needs:" not in ci
+    assert ci.count("- uses: actions/checkout@v6") == 2
+    assert (
+        "      - name: Install Python\n"
+        "        working-directory: backend\n"
+        "        run: uv python install\n"
+    ) in ci
