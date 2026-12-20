@@ -165,6 +165,7 @@ SPLIT_SHARED_FILES = (
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("web/README.md", "README.md"),
     ENV_EXAMPLE,
+    FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
 )
 
 WEB = Profile(
@@ -198,7 +199,6 @@ WEB = Profile(
         FileSpec("web/style.css", "frontend/src/style.css"),
         FileSpec("scripts/web/check.py", "scripts/check.py"),
         FileSpec("scripts/web/fix.py", "scripts/fix.py"),
-        FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
     npm_install=True,
     playwright=False,
@@ -213,6 +213,16 @@ WEB = Profile(
     template_context=(
         ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
         ("README_EXTRA_SETUP", ""),
+        (
+            "CI_FRONTEND_TEST_STEPS",
+            "      - name: Frontend test\n"
+            "        working-directory: frontend\n"
+            "        run: npm run test\n"
+            "\n"
+            "      - name: Frontend typecheck\n"
+            "        working-directory: frontend\n"
+            "        run: npm run typecheck",
+        ),
     ),
 )
 
@@ -241,7 +251,6 @@ GAME = Profile(
         FileSpec("game/style.css", "frontend/src/style.css"),
         FileSpec("scripts/game/check.py", "scripts/check.py"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py"),
-        FileSpec("game/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     ),
     npm_install=True,
     playwright=True,
@@ -252,6 +261,24 @@ GAME = Profile(
     template_context=(
         ("TSCONFIG_JSX_OPTION", ""),
         ("README_EXTRA_SETUP", "\n    npm --prefix frontend exec playwright install chromium"),
+        (
+            "CI_FRONTEND_TEST_STEPS",
+            "      - name: Install Playwright Chromium\n"
+            "        working-directory: frontend\n"
+            "        run: |\n"
+            "          if node -e \"process.exit(require('./package.json')"
+            ".scripts['test:e2e'] ? 0 : 1)\"; then\n"
+            "            npx playwright install --with-deps chromium\n"
+            "          fi\n"
+            "\n"
+            "      - name: Frontend test\n"
+            "        working-directory: frontend\n"
+            "        run: npm run test --if-present\n"
+            "\n"
+            "      - name: Frontend browser test\n"
+            "        working-directory: frontend\n"
+            "        run: npm run test:e2e --if-present",
+        ),
     ),
 )
 

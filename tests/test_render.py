@@ -57,6 +57,7 @@ def _full_context() -> dict[str, str]:
         ("base/gitattributes", "GITATTRIBUTES_EXTRA_LF"),
         ("web/README.md", "README_EXTRA_SETUP"),
         ("web/tsconfig.app.json", "TSCONFIG_JSX_OPTION"),
+        ("web/ci.yml", "CI_FRONTEND_TEST_STEPS"),
     ],
 )
 def test_render_missing_profile_slot_raises(template: str, slot_key: str) -> None:
