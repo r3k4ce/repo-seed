@@ -13,7 +13,7 @@ from reposeed.cli import Options
 from reposeed.create import ScaffoldError, create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import read_template
-from reposeed.rollback import MARKER_NAME
+from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
@@ -1215,6 +1215,145 @@ def test_rollback_failure_leaves_marker_and_preserves_original_error(
     assert info.value.cleanup_status == "failed"
     assert (project / MARKER_NAME).is_file()
     assert (project / "pyproject.toml").is_file()
+
+
+def test_rollback_tracker_prunes_new_dirs_and_skips_redundant_marker_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    tracker = RollbackTracker(project)
+    writes = 0
+    real_write = tracker._write_marker
+
+    def counting_write(created: Sequence[str]) -> None:
+        nonlocal writes
+        writes += 1
+        real_write(created)
+
+    monkeypatch.setattr(tracker, "_write_marker", counting_write)
+    tracker.start()
+    assert writes == 1
+
+    # No new entries: sync() should not rewrite the marker.
+    tracker.sync()
+    assert writes == 1
+
+    # Newly created directories should be recorded only at their top-level root.
+    nested = project / ".venv" / "lib" / "site-packages" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    tracker.sync()
+    assert writes == 2
+
+    recorded = json.loads((project / MARKER_NAME).read_text(encoding="utf-8"))["created"]
+    assert recorded == [".venv", "pyproject.toml"]
+
+    # Adding more files inside an already-tracked directory should not rewrite the marker.
+    (nested / "extra.py").write_text("y = 2\n", encoding="utf-8")
+    tracker.sync()
+    assert writes == 2
+
+    assert tracker.rollback() is True
+    assert list(project.iterdir()) == []
+
+
+def test_rollback_tracker_preserves_preexisting_dir_and_removes_new_inner_paths(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+    notes = project / "notes"
+    notes.mkdir()
+    (notes / "keep.txt").write_text("keep\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    tracker = RollbackTracker(project)
+    tracker.start()
+
+    # Add a new file and a new nested directory inside the pre-existing directory.
+    (notes / "added.txt").write_text("remove me\n", encoding="utf-8")
+    sub = notes / "new_sub" / "deep"
+    sub.mkdir(parents=True)
+    (sub / "leaf.txt").write_text("remove tree\n", encoding="utf-8")
+    tracker.sync()
+
+    recorded = json.loads((project / MARKER_NAME).read_text(encoding="utf-8"))["created"]
+    assert recorded == ["notes/added.txt", "notes/new_sub"]
+
+    assert tracker.rollback() is True
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_tracker_deletes_readonly_tree_and_directory_symlink_safely(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+    external = tmp_path / "external_target"
+    external.mkdir()
+    external_file = external / "important.txt"
+    external_file.write_text("do not delete\n", encoding="utf-8")
+
+    tracker = RollbackTracker(project)
+    tracker.start()
+
+    # Create a nested read-only directory tree.
+    ro_dir = project / "readonly_tree" / "inner"
+    ro_dir.mkdir(parents=True)
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("readonly\n", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+    os.chmod(ro_dir, stat.S_IREAD | stat.S_IEXEC)
+
+    # Create a symlink to an external directory when the platform permits symlinks.
+    link = project / "ext_link"
+    created_symlink = False
+    try:
+        link.symlink_to(external, target_is_directory=True)
+        created_symlink = True
+    except OSError:
+        created_symlink = False
+
+    tracker.sync()
+    assert tracker.rollback() is True
+    assert list(project.iterdir()) == []
+    if created_symlink:
+        assert external_file.read_text(encoding="utf-8") == "do not delete\n"
+
+
+def test_create_skips_tracker_when_created_root_is_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("RollbackTracker should not be created when created_root is True")
+
+    monkeypatch.setattr(reposeed.create, "RollbackTracker", fail_if_called)
+    runner = FakeRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    create(options, runner, workspace, tmp_path / "home")
+    assert (target / "pyproject.toml").is_file()
+    assert not (target / MARKER_NAME).exists()
+
+
+def test_create_skips_redundant_final_sync_before_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    sync_calls = 0
+    real_sync = RollbackTracker.sync
+
+    def counting_sync(self: RollbackTracker) -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+        real_sync(self)
+
+    monkeypatch.setattr(RollbackTracker, "sync", counting_sync)
+    _create(BASE, project)
+    # _init_python + 2 uv_adds + _write_files + _install_frontend = 5 (no 6th sync after hooks).
+    assert sync_calls == 5
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))
