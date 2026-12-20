@@ -247,7 +247,7 @@ def test_subprocess_runner_run_prefixed_cp1252_stdout(
     import sys
 
     buffer = io.BytesIO()
-    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict")
+    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict", newline="\n")
     monkeypatch.setattr(sys, "stdout", stream)
 
     SubprocessRunner().run_prefixed(
