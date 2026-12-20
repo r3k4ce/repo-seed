@@ -1,8 +1,11 @@
 """External tool access: command runner, lookup and version checks."""
 
+import contextlib
 import re
 import shutil
 import subprocess
+import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -33,8 +36,24 @@ class Runner(Protocol):
     def output(self, command: Sequence[str]) -> str: ...
 
 
+def _write_stdout(text: str) -> None:
+    """Write ``text`` to ``sys.stdout``, replacing characters unencodable by legacy consoles."""
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "utf-8"
+        safe = text.encode(encoding, errors="replace").decode(encoding)
+        sys.stdout.write(safe)
+    sys.stdout.flush()
+
+
 class SubprocessRunner:
     """Runs real commands without a shell, resolving them like the user's shell would."""
+
+    def __init__(self) -> None:
+        self._output_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen[str]] = set()
 
     def run(self, command: Sequence[str], cwd: Path) -> None:
         name = command[0]
@@ -44,6 +63,48 @@ class SubprocessRunner:
         completed = subprocess.run([resolved, *command[1:]], cwd=cwd, check=False)
         if completed.returncode != 0:
             raise CommandError(command, completed.returncode)
+
+    def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None:
+        """Run ``command`` and emit combined stdout/stderr lines prefixed with ``[prefix]``."""
+        name = command[0]
+        resolved = shutil.which(name)
+        if resolved is None:
+            raise SetupError(f"'{name}' was not found on PATH.")
+        proc = subprocess.Popen(
+            [resolved, *command[1:]],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        with self._active_lock:
+            self._active_procs.add(proc)
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    formatted = f"[{prefix}] {line}"
+                    if not formatted.endswith("\n"):
+                        formatted += "\n"
+                    with self._output_lock:
+                        _write_stdout(formatted)
+            returncode = proc.wait()
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            with self._active_lock:
+                self._active_procs.discard(proc)
+        if returncode != 0:
+            raise CommandError(command, returncode)
+
+    def terminate_active(self) -> None:
+        """Terminate any active subprocesses started via ``run_prefixed``."""
+        with self._active_lock:
+            active = list(self._active_procs)
+        for proc in active:
+            with contextlib.suppress(OSError):
+                proc.terminate()
 
     def which(self, name: str) -> str | None:
         return shutil.which(name)

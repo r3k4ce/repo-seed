@@ -1,6 +1,8 @@
 import json
 import os
 import stat
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -301,20 +303,45 @@ WEB = replace(BASE, profile="web")
 WEB_INIT = (
     "uv init --package --no-workspace --name demo-app-backend --python 3.12 --vcs none backend | ."
 )
-WEB_CALLS = [
+WEB_PRE_CALLS = [
     "uv --version | .",
     "node --version | .",
     WEB_INIT,
     "git init | .",
-    WEB_RUNTIME_ADD,
-    WEB_DEV_ADD,
-    "npm install --no-audit --legacy-peer-deps | frontend",
-    "uv --project backend run pre-commit install --hook-type pre-commit --hook-type pre-push | .",
 ]
+WEB_BACKEND_CALLS = [WEB_RUNTIME_ADD, WEB_DEV_ADD]
+NPM_INSTALL = "npm install --no-audit --legacy-peer-deps | frontend"
+WEB_HOOK_INSTALL = (
+    "uv --project backend run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
+)
+
+
+def _assert_split_calls(
+    calls: Sequence[str],
+    *,
+    pre: Sequence[str],
+    backend: Sequence[str],
+    frontend: Sequence[str],
+    post: Sequence[str] = (),
+) -> None:
+    assert list(calls[: len(pre)]) == list(pre)
+    end = len(calls) - len(post) if post else len(calls)
+    if post:
+        assert list(calls[end:]) == list(post)
+    middle = list(calls[len(pre) : end])
+    assert [call for call in middle if call.endswith(" | backend")] == list(backend)
+    assert [call for call in middle if call.endswith(" | frontend")] == list(frontend)
+    assert len(middle) == len(backend) + len(frontend)
 
 
 def test_web_calls(tmp_path: Path) -> None:
-    assert _create(WEB, _project(tmp_path)).calls == WEB_CALLS
+    _assert_split_calls(
+        _create(WEB, _project(tmp_path)).calls,
+        pre=WEB_PRE_CALLS,
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL],
+        post=[WEB_HOOK_INSTALL],
+    )
 
 
 def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -338,14 +365,12 @@ def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 def test_web_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     project = _project(tmp_path)
     runner = _create(replace(WEB, no_git=True), project)
-    assert runner.calls == [
-        "uv --version | .",
-        "node --version | .",
-        WEB_INIT,
-        WEB_RUNTIME_ADD,
-        WEB_DEV_ADD,
-        "npm install --no-audit --legacy-peer-deps | frontend",
-    ]
+    _assert_split_calls(
+        runner.calls,
+        pre=["uv --version | .", "node --version | .", WEB_INIT],
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL],
+    )
     assert not (project / ".git").exists()
     assert capsys.readouterr().err == ""
 
@@ -446,8 +471,8 @@ def test_playwright_installs_browser_after_npm(
 ) -> None:
     monkeypatch.setitem(PROFILES, "web", replace(PROFILES["web"], playwright=True))
     calls = _create(WEB, _project(tmp_path)).calls
-    npm = calls.index("npm install --no-audit --legacy-peer-deps | frontend")
-    assert calls[npm + 1] == "npm exec playwright install chromium | frontend"
+    frontend_calls = [call for call in calls if call.endswith(" | frontend")]
+    assert frontend_calls == [NPM_INSTALL, PLAYWRIGHT_INSTALL]
 
 
 GAME = replace(BASE, profile="game")
@@ -455,9 +480,13 @@ PLAYWRIGHT_INSTALL = "npm exec playwright install chromium | frontend"
 
 
 def test_game_calls(tmp_path: Path) -> None:
-    calls = _create(GAME, _project(tmp_path)).calls
-    npm = WEB_CALLS.index("npm install --no-audit --legacy-peer-deps | frontend")
-    assert calls == [*WEB_CALLS[: npm + 1], PLAYWRIGHT_INSTALL, *WEB_CALLS[npm + 1 :]]
+    _assert_split_calls(
+        _create(GAME, _project(tmp_path)).calls,
+        pre=WEB_PRE_CALLS,
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL, PLAYWRIGHT_INSTALL],
+        post=[WEB_HOOK_INSTALL],
+    )
 
 
 def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -481,10 +510,12 @@ def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
 
 def test_game_no_git_still_installs_browser(tmp_path: Path) -> None:
     runner = _create(replace(GAME, no_git=True), _project(tmp_path))
-    assert runner.calls[-2:] == [
-        "npm install --no-audit --legacy-peer-deps | frontend",
-        PLAYWRIGHT_INSTALL,
-    ]
+    _assert_split_calls(
+        runner.calls,
+        pre=["uv --version | .", "node --version | .", WEB_INIT],
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL, PLAYWRIGHT_INSTALL],
+    )
 
 
 def test_game_files(tmp_path: Path) -> None:
@@ -1423,3 +1454,126 @@ def test_ci_job_layout(tmp_path: Path, name: str) -> None:
         "        working-directory: backend\n"
         "        run: uv python install\n"
     ) in ci
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+def test_split_installs_overlap_and_preserve_file_ordering(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    barrier = threading.Barrier(2, timeout=5.0)
+    observations: dict[str, bool] = {}
+    prefixes_seen: list[tuple[str, tuple[str, ...]]] = []
+
+    class BarrierRunner(FakeRunner):
+        def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None:
+            with self._lock:
+                prefixes_seen.append((prefix, tuple(command[:2])))
+            if list(command[:2]) == ["uv", "add"] and "--frozen" in command:
+                pyproject = (self.root / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+                observations["ruff_not_appended_yet"] = "[tool.ruff]" not in pyproject
+                barrier.wait()
+            elif list(command[:2]) == ["npm", "install"]:
+                observations["package_json_ready"] = (
+                    self.root / "frontend" / "package.json"
+                ).is_file()
+                barrier.wait()
+            super().run(command, cwd)
+
+    runner = BarrierRunner(project)
+    create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+
+    assert observations == {"ruff_not_appended_yet": True, "package_json_ready": True}
+    assert ("backend", ("uv", "add")) in prefixes_seen
+    assert ("frontend", ("npm", "install")) in prefixes_seen
+    final_pyproject = (project / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[tool.ruff]" in final_pyproject
+
+
+@pytest.mark.parametrize("created_root", [False, True], ids=["in-place-rollback", "new-target"])
+def test_split_install_waits_for_sibling_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, created_root: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if created_root:
+        target = workspace / "my-app"
+        options = replace(WEB, name="my-app", target=Path("my-app"))
+        cwd = workspace
+    else:
+        target = _project(tmp_path)
+        options = WEB
+        cwd = target
+
+    sibling_started = threading.Event()
+    sibling_finished = threading.Event()
+    sibling_done_at_cleanup: list[bool] = []
+
+    class SlowSiblingRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                sibling_started.set()
+                time.sleep(0.08)
+                (cwd / "slow-artifact.txt").write_text("done\n", encoding="utf-8")
+                sibling_finished.set()
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                assert sibling_started.wait(timeout=5.0)
+                raise CommandError(command, 2)
+            super().run(command, cwd)
+
+    if created_root:
+        real_cleanup = reposeed.create._cleanup_target
+
+        def checked_cleanup(root: Path, created_dirs: Sequence[Path]) -> None:
+            sibling_done_at_cleanup.append(sibling_finished.is_set())
+            real_cleanup(root, created_dirs)
+
+        monkeypatch.setattr(reposeed.create, "_cleanup_target", checked_cleanup)
+    else:
+        real_rollback = reposeed.rollback.RollbackTracker.rollback
+
+        def checked_rollback(self: reposeed.rollback.RollbackTracker) -> bool:
+            sibling_done_at_cleanup.append(sibling_finished.is_set())
+            return real_rollback(self)
+
+        monkeypatch.setattr(reposeed.rollback.RollbackTracker, "rollback", checked_rollback)
+
+    runner = SlowSiblingRunner(target)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, cwd, tmp_path / "home")
+
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cleanup_status == "cleaned"
+    assert sibling_done_at_cleanup == [True]
+    if created_root:
+        assert not target.exists()
+    else:
+        assert list(target.iterdir()) == []
+
+
+def test_split_install_both_fail_surfaces_first_error_after_both_finish(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    frontend_failed = threading.Event()
+    backend_finished = threading.Event()
+
+    class DualFailRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                frontend_failed.set()
+                raise CommandError(command, 11)
+            if list(command[:2]) == ["uv", "add"]:
+                assert frontend_failed.wait(timeout=5.0)
+                time.sleep(0.05)
+                backend_finished.set()
+                raise CommandError(command, 22)
+            super().run(command, cwd)
+
+    runner = DualFailRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(WEB, runner, project, tmp_path / "home")
+
+    assert backend_finished.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 11
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []

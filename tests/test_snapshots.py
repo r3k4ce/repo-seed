@@ -5,6 +5,7 @@ After a deliberate change, rewrite the snapshots with
 """
 
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,27 @@ def _stored_path(path: str) -> str:
     return f"{path}{STORED_SUFFIX}" if path.rsplit("/", 1)[-1] in GIT_FILES else path
 
 
+def _canonical_commands(calls: Sequence[str]) -> list[str]:
+    """Order contiguous concurrent backend/frontend calls deterministically."""
+    result: list[str] = []
+    backend: list[str] = []
+    frontend: list[str] = []
+    for call in calls:
+        if call.endswith(" | backend"):
+            backend.append(call)
+        elif call.endswith(" | frontend"):
+            frontend.append(call)
+        else:
+            result.extend(backend)
+            result.extend(frontend)
+            backend.clear()
+            frontend.clear()
+            result.append(call)
+    result.extend(backend)
+    result.extend(frontend)
+    return result
+
+
 def _generate(profile: str, tmp_path: Path) -> dict[str, bytes]:
     project = tmp_path / "demo-app"
     project.mkdir()
@@ -41,7 +63,8 @@ def _generate(profile: str, tmp_path: Path) -> dict[str, bytes]:
     files = {_stored_path(path): content for path, content in generated.items()}
     assert len(files) == len(generated)
     assert COMMANDS not in files
-    files[COMMANDS] = "".join(f"{call}\n" for call in runner.calls).encode("utf-8")
+    commands = _canonical_commands(runner.calls)
+    files[COMMANDS] = "".join(f"{call}\n" for call in commands).encode("utf-8")
     return files
 
 

@@ -5,6 +5,7 @@ records each command as ``"<command> | <cwd relative to the project>"``.
 ``tree`` snapshots the generated files under a project directory.
 """
 
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -67,6 +68,7 @@ class FakeRunner(Runner):
     ) -> None:
         self.root = root
         self.calls: list[str] = []
+        self._lock = threading.Lock()
         self.missing = set(missing)
         # The oldest uv and Node.js that versions.env allows.
         versions = bundled_versions()
@@ -77,7 +79,9 @@ class FakeRunner(Runner):
         }
 
     def run(self, command: Sequence[str], cwd: Path) -> None:
-        self.calls.append(f"{' '.join(command)} | {_relative(cwd, self.root)}")
+        entry = f"{' '.join(command)} | {_relative(cwd, self.root)}"
+        with self._lock:
+            self.calls.append(entry)
         if list(command[:2]) == ["uv", "init"]:
             self._uv_init(command[2:], cwd)
         elif list(command[:2]) == ["git", "init"]:
@@ -87,7 +91,8 @@ class FakeRunner(Runner):
         return None if name in self.missing else f"/fake/bin/{name}"
 
     def output(self, command: Sequence[str]) -> str:
-        self.calls.append(f"{' '.join(command)} | .")
+        with self._lock:
+            self.calls.append(f"{' '.join(command)} | .")
         return self.outputs.get(command[0], "")
 
     def _uv_init(self, args: Sequence[str], cwd: Path) -> None:
