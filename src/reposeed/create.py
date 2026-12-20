@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from reposeed.metadata import write_metadata
 from reposeed.naming import package_name, project_name, ruff_target
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import append_file, read_template, render, write_file
@@ -63,7 +64,9 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     return versions[key]
 
 
-def _context(profile: Profile, options: "Options", versions: Mapping[str, str]) -> dict[str, str]:
+def build_context(
+    profile: Profile, options: "Options", versions: Mapping[str, str]
+) -> dict[str, str]:
     project = project_name(options.name)
     package = package_name(project)
     context = {
@@ -184,7 +187,7 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
     if profile.needs_node:
         require_node(runner, _pin(versions, "NODE_MIN"), profile.name)
 
-    context = _context(profile, options, versions)
+    context = build_context(profile, options, versions)
     _say(render(profile.header, context, source=f"{profile.name} header"))
 
     _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
@@ -195,6 +198,7 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         runner.run(_uv_add_command(add, versions), python_dir)
 
     _write_files(profile, options, context, cwd)
+    write_metadata(cwd, profile, options, versions)
     _install_frontend(profile, runner, cwd)
     _install_hooks(profile, options, runner, cwd)
     _say(f"\n{DONE}")

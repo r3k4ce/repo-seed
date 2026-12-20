@@ -21,6 +21,9 @@ DELIBERATE_DESKTOP_CHANGES = frozenset({".github/workflows/ci.yml"})
 The spec's deliberate change "install libegl1 in generated desktop CI" adds a step
 to ``.github/workflows/ci.yml``. Nothing else may differ."""
 
+DELIBERATE_PYTHON_ONLY_FILES = frozenset({".reposeed.json"})
+"""Files written by the Python scaffolder that new-project.ps1 does not generate."""
+
 DELIBERATE_COMMAND_CHANGE = " --no-workspace"
 """Flag the Python scaffolder passes to ``uv init`` and new-project.ps1 does not.
 
@@ -98,7 +101,10 @@ def test_matches_powershell(
     powershell_tree, powershell_calls, _, _ = powershell
     python_tree, python_calls, _, _ = python
     assert powershell_tree
-    assert sorted(python_tree) == sorted(powershell_tree)
+    assert set(python_tree) >= DELIBERATE_PYTHON_ONLY_FILES
+    assert sorted(
+        path for path in python_tree if path not in DELIBERATE_PYTHON_ONLY_FILES
+    ) == sorted(powershell_tree)
     for path, content in powershell_tree.items():
         if path not in DELIBERATE_DESKTOP_CHANGES:
             assert python_tree[path] == content, path
