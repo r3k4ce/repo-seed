@@ -260,14 +260,15 @@ def _write_files(
     options: "Options",
     context: Mapping[str, str],
     root: Path,
-    tracker: RollbackTracker,
+    tracker: RollbackTracker | None,
 ) -> None:
     for spec in profile.files:
         if spec.when == "github_actions" and options.no_github_actions:
             continue
         text = render(read_template(spec.template), context, source=spec.template)
         path = root / render(spec.dest, context, source=spec.dest)
-        tracker.backup(path)
+        if tracker is not None:
+            tracker.backup(path)
         if spec.mode == "append":
             append_file(path, text)
         else:
@@ -434,25 +435,29 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.force and not created_root:
             cleanup_incomplete(root, profile.fresh_paths)
 
-        tracker = RollbackTracker(root)
-        tracker.start()
-        _backup_known_files(profile, options, context, root, tracker)
+        if not created_root:
+            tracker = RollbackTracker(root)
+            tracker.start()
+            _backup_known_files(profile, options, context, root, tracker)
         _init_python(profile, options, context["PROJECT_NAME"], runner, root)
-        tracker.sync()
+        if tracker is not None:
+            tracker.sync()
         python_dir = _python_dir(profile, root)
         last_uv_add = len(profile.uv_adds) - 1
         for index, add in enumerate(profile.uv_adds):
             if add.message:
                 _say(add.message)
             runner.run(_uv_add_command(add, versions, frozen=index < last_uv_add), python_dir)
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
 
         _write_files(profile, options, context, root, tracker)
-        tracker.sync()
+        if tracker is not None:
+            tracker.sync()
         _install_frontend(profile, runner, root)
-        tracker.sync()
+        if tracker is not None:
+            tracker.sync()
         _install_hooks(profile, options, runner, root)
-        tracker.sync()
     except (
         CommandError,
         KeyboardInterrupt,
@@ -490,5 +495,6 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
             cleanup_error=cleanup_error,
         ) from error
 
-    tracker.commit()
+    if tracker is not None:
+        tracker.commit()
     _say(f"\n{_done_message(profile, context, options, root, cwd)}")

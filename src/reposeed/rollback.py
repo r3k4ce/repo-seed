@@ -167,12 +167,36 @@ class RollbackTracker:
         if path.is_file() and not path.is_symlink():
             self._backups[rel] = path.read_bytes()
 
-    def _discover_created(self) -> None:
-        current = _snapshot_paths(self.root)
-        for rel in sorted(current - self._preexisting):
-            if rel not in self._created_set:
-                self._created_set.add(rel)
-                self._created.append(rel)
+    def _discover_created(self) -> bool:
+        discovered: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.root, topdown=True, followlinks=False):
+            rel_base = Path(dirpath).relative_to(self.root)
+            prefix = "" if rel_base == Path(".") else f"{rel_base.as_posix()}/"
+            kept_dirs: list[str] = []
+            for name in dirnames:
+                rel = f"{prefix}{name}"
+                if rel == MARKER_NAME:
+                    continue
+                if rel in self._preexisting:
+                    kept_dirs.append(name)
+                elif rel not in self._created_set:
+                    discovered.append(rel)
+            dirnames[:] = kept_dirs
+            for name in filenames:
+                rel = f"{prefix}{name}"
+                if (
+                    rel != MARKER_NAME
+                    and rel not in self._preexisting
+                    and rel not in self._created_set
+                ):
+                    discovered.append(rel)
+
+        if not discovered:
+            return False
+        for rel in sorted(discovered):
+            self._created_set.add(rel)
+            self._created.append(rel)
+        return True
 
     def _write_marker(self, created: Sequence[str]) -> None:
         payload = json.dumps({"created": list(created)}, indent=2) + "\n"
@@ -180,8 +204,8 @@ class RollbackTracker:
 
     def sync(self) -> None:
         """Record any newly created files and directories to the in-progress marker."""
-        self._discover_created()
-        self._write_marker(self._created)
+        if self._discover_created():
+            self._write_marker(self._created)
 
     def commit(self) -> None:
         """Remove the in-progress marker after scaffolding succeeds."""
@@ -202,7 +226,7 @@ class RollbackTracker:
             if target is None:
                 continue
             try:
-                _remove_entry(target)
+                _remove_tree(target)
             except OSError:
                 failed = True
                 remaining.append(rel)
