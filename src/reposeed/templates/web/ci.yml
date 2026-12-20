@@ -34,11 +34,11 @@ jobs:
 
       - name: Ruff format check
         working-directory: backend
-        run: uv run --locked ruff format --check .
+        run: uv run --locked ruff format --check . ../scripts
 
       - name: Ruff lint
         working-directory: backend
-        run: uv run --locked ruff check .
+        run: uv run --locked ruff check . ../scripts
 
       - name: Pyright
         working-directory: backend
@@ -65,11 +65,15 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-__CI_FRONTEND_TEST_STEPS__
-
       - name: Frontend lint
         working-directory: frontend
         run: npm run lint
+
+      - name: Frontend typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
+__CI_FRONTEND_TEST_STEPS__
 
       - name: Frontend build
         working-directory: frontend

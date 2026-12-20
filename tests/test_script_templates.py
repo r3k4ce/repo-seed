@@ -3,13 +3,14 @@
 Each template runs as a real subprocess against fake ``uv`` and ``npm`` tools,
 written in Python and placed alone on PATH. Every fake logs
 ``<tool> <args> | cwd=<folder name> | venv=<VIRTUAL_ENV or unset>`` and exits 3
-when ``<tool> <args>`` equals ``$FAKE_FAIL_ON``.
+when ``<tool> <args>`` matches a line in ``$FAKE_FAIL_ON``.
 """
 
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,12 @@ from reposeed.profiles import PROFILES as SCAFFOLD_PROFILES
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "src" / "reposeed" / "templates" / "scripts"
 PROFILES = ("base", "web", "game")
+SPLIT_PROFILES = ("web", "game")
 TASKS = ("check", "fix")
 CASES = [(profile, task) for profile in PROFILES for task in TASKS]
 CASE_IDS = [f"{profile}-{task}" for profile, task in CASES]
+SPLIT_CASES = [(profile, task) for profile in SPLIT_PROFILES for task in TASKS]
+SPLIT_CASE_IDS = [f"{profile}-{task}" for profile, task in SPLIT_CASES]
 
 HELPER_START = "# --- shared helper ---"
 HELPER_END = "# --- end shared helper ---"
@@ -35,8 +39,8 @@ line = " ".join([{tool!r}, *sys.argv[1:]])
 venv = os.environ.get("VIRTUAL_ENV", "unset")
 with open({log!r}, "a", encoding="utf-8") as log:
     log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
-fail_on = os.environ.get("FAKE_FAIL_ON", "")
-sys.exit(3 if fail_on and line == fail_on else 0)
+fail_on = {{item for item in os.environ.get("FAKE_FAIL_ON", "").splitlines() if item}}
+sys.exit(3 if line in fail_on else 0)
 """
 
 
@@ -72,7 +76,11 @@ def _project(case_dir: Path, profile: str, task: str) -> Path:
 
 
 def _run(
-    bin_dir: Path, project: Path, task: str, fail_on: str = ""
+    bin_dir: Path,
+    project: Path,
+    task: str,
+    fail_on: str = "",
+    args: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run a template from backend/ with only the fakes on PATH and a caller VIRTUAL_ENV."""
     env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv", "FAKE_FAIL_ON": fail_on}
@@ -81,7 +89,7 @@ def _run(
         if name in os.environ:
             env[name] = os.environ[name]
     return subprocess.run(
-        [sys.executable, str(project / "scripts" / f"{task}.py")],
+        [sys.executable, str(project / "scripts" / f"{task}.py"), *args],
         cwd=project / "backend",
         env=env,
         capture_output=True,
@@ -94,26 +102,42 @@ def _calls(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines()
 
 
-def _expected_steps(profile: str, task: str, project_name: str) -> list[str]:
+def _expected_python_steps(profile: str, task: str, project_name: str) -> list[str]:
     python_cwd = project_name if profile == "base" else "backend"
+    targets = "." if profile == "base" else ". ../scripts"
     if task == "check":
-        python_steps = ["uv run ruff format --check .", "uv run ruff check ."]
+        python_steps = [f"uv run ruff format --check {targets}", f"uv run ruff check {targets}"]
     else:
-        python_steps = ["uv run ruff check . --fix", "uv run ruff format .", "uv run ruff check ."]
+        python_steps = [
+            f"uv run ruff check {targets} --fix",
+            f"uv run ruff format {targets}",
+            f"uv run ruff check {targets}",
+        ]
     python_steps += ["uv run pyright", "uv run pytest"]
+    return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps]
+
+
+def _expected_frontend_steps(profile: str, task: str) -> list[str]:
+    prefix = ["npm run lint:fix"] if task == "fix" else []
     npm_steps = {
         "base": [],
-        "web": ["npm run test", "npm run typecheck", "npm run lint", "npm run build"],
+        "web": [*prefix, "npm run lint", "npm run typecheck", "npm run test", "npm run build"],
         "game": [
+            *prefix,
+            "npm run lint",
+            "npm run typecheck",
             "npm run test --if-present",
             "npm run test:e2e --if-present",
-            "npm run lint",
             "npm run build",
         ],
     }[profile]
-    return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps] + [
-        f"{step} | cwd=frontend | venv=unset" for step in npm_steps
-    ]
+    return [f"{step} | cwd=frontend | venv=unset" for step in npm_steps]
+
+
+def _expected_steps(profile: str, task: str, project_name: str) -> list[str]:
+    return _expected_python_steps(profile, task, project_name) + _expected_frontend_steps(
+        profile, task
+    )
 
 
 @pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
@@ -182,6 +206,8 @@ def test_stops_at_first_failure(tmp_path: Path) -> None:
 
     assert completed.returncode == 3
     assert _calls(log) == _expected_steps("base", "check", project.name)[:2]
+    assert "Failed steps (1):" in completed.stderr
+    assert "> uv run ruff check . (exit 3)" in completed.stderr
 
 
 def test_missing_tool(tmp_path: Path) -> None:
@@ -205,3 +231,110 @@ def test_prints_commands(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert "> uv run ruff format --check ." in completed.stdout
     assert "> uv run pytest" in completed.stdout
+    assert "[backend]" not in completed.stdout
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_prints_directory_prefixes(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "[backend] > uv run pyright" in completed.stdout
+    assert "[frontend] > npm run lint" in completed.stdout
+    assert "[frontend] > npm run typecheck" in completed.stdout
+
+
+@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
+def test_help_flag(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--help",))
+
+    assert completed.returncode == 0
+    assert "usage:" in completed.stdout.lower()
+    assert "--keep-going" in completed.stdout
+    if profile == "base":
+        assert "--backend" not in completed.stdout
+        assert "--frontend" not in completed.stdout
+    else:
+        assert "--backend" in completed.stdout
+        assert "--frontend" in completed.stdout
+    assert _calls(log) == []
+
+
+@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
+def test_unknown_flag(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--does-not-exist",))
+
+    assert completed.returncode != 0
+    assert "usage:" in completed.stderr.lower()
+    assert _calls(log) == []
+
+
+def test_base_rejects_split_scope_flags(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, "base", "check")
+
+    completed = _run(bin_dir, project, "check", args=("--backend",))
+
+    assert completed.returncode != 0
+    assert "usage:" in completed.stderr.lower()
+    assert _calls(log) == []
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_scope_flags(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    backend_only = _run(bin_dir, project, task, args=("--backend",))
+    assert backend_only.returncode == 0, backend_only.stderr
+    assert _calls(log) == _expected_python_steps(profile, task, project.name)
+
+    log.write_text("", encoding="utf-8")
+    frontend_only = _run(bin_dir, project, task, args=("--frontend",))
+    assert frontend_only.returncode == 0, frontend_only.stderr
+    assert _calls(log) == _expected_frontend_steps(profile, task)
+
+    log.write_text("", encoding="utf-8")
+    both = _run(bin_dir, project, task, args=("--backend", "--frontend"))
+    assert both.returncode == 0, both.stderr
+    assert _calls(log) == _expected_steps(profile, task, project.name)
+
+
+def test_keep_going_runs_all_steps_and_prints_summary(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(
+        bin_dir,
+        project,
+        "check",
+        fail_on="uv run ruff check . ../scripts\nnpm run lint",
+        args=("--keep-going",),
+    )
+
+    assert completed.returncode == 3
+    assert _calls(log) == _expected_steps("web", "check", project.name)
+    assert "Failed steps (2):" in completed.stderr
+    assert "[backend] > uv run ruff check . ../scripts (exit 3)" in completed.stderr
+    assert "[frontend] > npm run lint (exit 3)" in completed.stderr
+
+
+def test_keep_going_missing_tool_continues(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path, tools=("npm",))
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(bin_dir, project, "check", args=("--keep-going",))
+
+    assert completed.returncode == 127
+    assert "error: 'uv' was not found on PATH" in completed.stderr
+    assert "Failed steps (4):" in completed.stderr
+    assert _calls(log) == _expected_frontend_steps("web", "check")

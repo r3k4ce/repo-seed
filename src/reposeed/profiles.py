@@ -217,11 +217,7 @@ WEB = Profile(
             "CI_FRONTEND_TEST_STEPS",
             "      - name: Frontend test\n"
             "        working-directory: frontend\n"
-            "        run: npm run test\n"
-            "\n"
-            "      - name: Frontend typecheck\n"
-            "        working-directory: frontend\n"
-            "        run: npm run typecheck",
+            "        run: npm run test",
         ),
     ),
 )
