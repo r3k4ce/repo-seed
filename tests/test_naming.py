@@ -5,7 +5,6 @@ from reposeed.naming import (
     package_name,
     parse_ruff_target,
     project_name,
-    ruff_target,
 )
 
 
@@ -49,11 +48,3 @@ def test_package_name() -> None:
 )
 def test_parse_ruff_target(python: str, expected: str | None) -> None:
     assert parse_ruff_target(python) == expected
-
-
-@pytest.mark.parametrize(
-    ("python", "expected"),
-    [("3.13", "py313"), ("3.12.4", "py312"), ("latest", "py312"), ("", "py312")],
-)
-def test_ruff_target(python: str, expected: str) -> None:
-    assert ruff_target(python) == expected
