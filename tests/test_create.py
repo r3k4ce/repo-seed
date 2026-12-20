@@ -930,7 +930,7 @@ def test_cleanup_failure_reports_failed_status_and_exact_path(
     def locked_remove(_path: Path) -> None:
         raise PermissionError(13, "file is in use")
 
-    monkeypatch.setattr(reposeed.create, "_remove_tree", locked_remove)
+    monkeypatch.setattr(reposeed.create, "remove_tree", locked_remove)
     runner = FailingAddRunner(target)
     options = replace(BASE, name="my-app", target=Path("my-app"))
     with pytest.raises(ScaffoldError) as info:

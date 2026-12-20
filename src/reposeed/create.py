@@ -1,8 +1,6 @@
 """Project creation: runs one profile from ``profiles.py`` in a target folder."""
 
 import keyword
-import os
-import stat
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,7 +17,7 @@ from reposeed.naming import (
 )
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
-from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
+from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete, remove_tree
 from reposeed.tools import CommandError, Runner, SetupError, require_node, require_uv
 from reposeed.versions import VersionsError, bundled_versions
 
@@ -323,27 +321,6 @@ def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
         runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
 
 
-def _unlink_file(path: Path) -> None:
-    try:
-        path.unlink()
-    except PermissionError:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        path.unlink()
-
-
-def _remove_tree(path: Path) -> None:
-    if path.is_symlink() or not path.is_dir():
-        _unlink_file(path)
-        return
-    for entry in list(path.iterdir()):
-        _remove_tree(entry)
-    try:
-        path.rmdir()
-    except PermissionError:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-        path.rmdir()
-
-
 def _missing_dirs(root: Path) -> list[Path]:
     """Return ``root`` and any missing ancestor directories, deepest first."""
     missing: list[Path] = []
@@ -359,7 +336,7 @@ def _missing_dirs(root: Path) -> list[Path]:
 def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
     if created_dirs:
         if root.exists():
-            _remove_tree(root)
+            remove_tree(root)
         for parent in created_dirs[1:]:
             if parent.exists():
                 parent.rmdir()
@@ -370,7 +347,7 @@ def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
     first_error: OSError | None = None
     for entry in list(root.iterdir()):
         try:
-            _remove_tree(entry)
+            remove_tree(entry)
         except OSError as error:
             if first_error is None:
                 first_error = error

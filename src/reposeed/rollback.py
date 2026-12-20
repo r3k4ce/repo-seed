@@ -80,7 +80,7 @@ def _remove_entry(path: Path) -> None:
             return
 
 
-def _remove_tree(path: Path) -> None:
+def remove_tree(path: Path) -> None:
     """Remove a file, symlink, or directory tree recursively, handling read-only entries."""
     try:
         st = os.lstat(path)
@@ -132,11 +132,11 @@ def cleanup_incomplete(root: Path, fresh_paths: Sequence[str]) -> None:
     for rel in _depth_desc_order(recorded):
         target = _safe_relative(root, rel)
         if target is not None:
-            _remove_tree(target)
+            remove_tree(target)
     for fresh in fresh_paths:
         target = _safe_relative(root, fresh)
         if target is not None:
-            _remove_tree(target)
+            remove_tree(target)
     _remove_entry(marker)
 
 
