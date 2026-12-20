@@ -36,6 +36,17 @@ class Runner(Protocol):
     def output(self, command: Sequence[str]) -> str: ...
 
 
+def _write_stdout(text: str) -> None:
+    """Write ``text`` to ``sys.stdout``, replacing characters unencodable by legacy consoles."""
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "utf-8"
+        safe = text.encode(encoding, errors="replace").decode(encoding)
+        sys.stdout.write(safe)
+    sys.stdout.flush()
+
+
 class SubprocessRunner:
     """Runs real commands without a shell, resolving them like the user's shell would."""
 
@@ -77,11 +88,11 @@ class SubprocessRunner:
                     if not formatted.endswith("\n"):
                         formatted += "\n"
                     with self._output_lock:
-                        sys.stdout.write(formatted)
-                        sys.stdout.flush()
-                proc.stdout.close()
+                        _write_stdout(formatted)
             returncode = proc.wait()
         finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
             with self._active_lock:
                 self._active_procs.discard(proc)
         if returncode != 0:

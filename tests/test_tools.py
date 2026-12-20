@@ -238,3 +238,27 @@ def test_subprocess_runner_terminate_active(tmp_path: Path) -> None:
     assert not thread.is_alive()
     assert len(errors) == 1
     assert isinstance(errors[0], CommandError)
+
+
+def test_subprocess_runner_run_prefixed_cp1252_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import sys
+
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+
+    SubprocessRunner().run_prefixed(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write('|\\u25a0| \\u2713\\n'.encode('utf-8'))",
+        ],
+        tmp_path,
+        "frontend",
+    )
+
+    stream.flush()
+    assert buffer.getvalue().decode("cp1252") == "[frontend] |?| ?\n"
