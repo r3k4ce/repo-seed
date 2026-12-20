@@ -68,7 +68,7 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
     print("\nAvailable profiles:")
     width = max(len(profile_name) for profile_name in PROFILES)
     for profile_name, spec in PROFILES.items():
-        print(f"  {profile_name:<{width}}  {spec.description}")
+        print(f"  {profile_name:<{width}}  {spec.summary}")
 
     profile = _prompt_choice("Profile", tuple(PROFILES), defaults.profile)
     python = _prompt_python(defaults.python)

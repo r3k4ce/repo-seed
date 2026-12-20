@@ -22,17 +22,28 @@ See the README for the current project description and usage.
   supported version, on Linux.
 - `docs/versioning.md` describes the version policy and the bump procedure.
 - `reposeed --version` prints `reposeed <version>`.
+- Generated projects now include `scripts/dev.py` (`uv run scripts/dev.py`)
+  to launch the app (or both backend and frontend dev servers for `web` and
+  `game`), and `base` projects include a minimal `src/<package>/__main__.py`.
 
 ### Changed
+
+- Default Pyright `--type-mode` changed from `standard` to `strict`
+  (still overridable with `--type-mode off|basic|standard|strict`).
+- Generated Ruff lint rules tightened (`BLE`, `S110`, `S112`, `C90` with
+  `max-complexity = 10`, `PLR0912`, `PLR0913`, `PLR0915`, `PERF`, `RET`,
+  `PIE`, `PGH003`, `PGH004`, with `PLR0913` ignored only on `tests/**`), and
+  frontend `tsconfig.app.json` / `eslint.config.js` tightened
+  (`noUncheckedIndexedAccess`, `noImplicitReturns`, `complexity`, `no-empty`,
+  `no-explicit-any`, `ban-ts-comment`).
 
 - **Breaking:** RepoSeed is a Python package, installed with
   `uv tool install git+https://github.com/r3k4ce/repo-seed` or
   `uv tool install --editable <checkout>`. `uv` is the only requirement.
-  The Bash scaffolder `new-project.sh` and the installers `install.sh` and
-  `install.ps1` are removed; delete `~/.local/bin/reposeed` and
-  `~/.local/share/reposeed` from the old installer before installing. The
-  PowerShell scaffolder `new-project.ps1` is no longer an entry point; it
-  stays in the repository for now only as a CI comparison reference.
+  The legacy scaffolders `new-project.sh` and `new-project.ps1` and the
+  installers `install.sh` and `install.ps1` are removed; delete
+  `~/.local/bin/reposeed` and `~/.local/share/reposeed` from the old installer
+  before installing.
 - **Breaking:** PowerShell-style options (`-Name`, `-Profile`, `-NoGit`, ...)
   are gone; `reposeed` takes the same `--options` on every OS.
 - The `desktop` profile works on Linux (and every other OS), not only from

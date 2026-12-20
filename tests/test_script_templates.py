@@ -3,13 +3,16 @@
 Each template runs as a real subprocess against fake ``uv`` and ``npm`` tools,
 written in Python and placed alone on PATH. Every fake logs
 ``<tool> <args> | cwd=<folder name> | venv=<VIRTUAL_ENV or unset>`` and exits 3
-when ``<tool> <args>`` equals ``$FAKE_FAIL_ON``.
+when ``<tool> <args>`` matches a line in ``$FAKE_FAIL_ON``.
 """
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -19,9 +22,12 @@ from reposeed.profiles import PROFILES as SCAFFOLD_PROFILES
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "src" / "reposeed" / "templates" / "scripts"
 PROFILES = ("base", "web", "game")
+SPLIT_PROFILES = ("web", "game")
 TASKS = ("check", "fix")
 CASES = [(profile, task) for profile in PROFILES for task in TASKS]
 CASE_IDS = [f"{profile}-{task}" for profile, task in CASES]
+SPLIT_CASES = [(profile, task) for profile in SPLIT_PROFILES for task in TASKS]
+SPLIT_CASE_IDS = [f"{profile}-{task}" for profile, task in SPLIT_CASES]
 
 HELPER_START = "# --- shared helper ---"
 HELPER_END = "# --- end shared helper ---"
@@ -29,14 +35,27 @@ HELPER_END = "# --- end shared helper ---"
 FAKE_TOOL = """\
 import os
 import sys
+import time
 from pathlib import Path
 
 line = " ".join([{tool!r}, *sys.argv[1:]])
 venv = os.environ.get("VIRTUAL_ENV", "unset")
 with open({log!r}, "a", encoding="utf-8") as log:
     log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
-fail_on = os.environ.get("FAKE_FAIL_ON", "")
-sys.exit(3 if fail_on and line == fail_on else 0)
+pid_dir = os.environ.get("FAKE_PID_DIR", "")
+if pid_dir:
+    (Path(pid_dir) / f"{tool}.pid").write_text(str(os.getpid()), encoding="utf-8")
+sleep_on = os.environ.get("FAKE_SLEEP_ON", "")
+if sleep_on in ({tool!r}, "both"):
+    time.sleep(10)
+wait_for = os.environ.get("FAKE_WAIT_FOR", "")
+if wait_for and pid_dir:
+    target = Path(pid_dir) / f"{{wait_for}}.pid"
+    deadline = time.monotonic() + 3.0
+    while not target.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+fail_on = {{item for item in os.environ.get("FAKE_FAIL_ON", "").splitlines() if item}}
+sys.exit(3 if line in fail_on else 0)
 """
 
 
@@ -72,7 +91,11 @@ def _project(case_dir: Path, profile: str, task: str) -> Path:
 
 
 def _run(
-    bin_dir: Path, project: Path, task: str, fail_on: str = ""
+    bin_dir: Path,
+    project: Path,
+    task: str,
+    fail_on: str = "",
+    args: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run a template from backend/ with only the fakes on PATH and a caller VIRTUAL_ENV."""
     env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv", "FAKE_FAIL_ON": fail_on}
@@ -81,7 +104,7 @@ def _run(
         if name in os.environ:
             env[name] = os.environ[name]
     return subprocess.run(
-        [sys.executable, str(project / "scripts" / f"{task}.py")],
+        [sys.executable, str(project / "scripts" / f"{task}.py"), *args],
         cwd=project / "backend",
         env=env,
         capture_output=True,
@@ -94,26 +117,42 @@ def _calls(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines()
 
 
-def _expected_steps(profile: str, task: str, project_name: str) -> list[str]:
+def _expected_python_steps(profile: str, task: str, project_name: str) -> list[str]:
     python_cwd = project_name if profile == "base" else "backend"
+    targets = "." if profile == "base" else ". ../scripts"
     if task == "check":
-        python_steps = ["uv run ruff format --check .", "uv run ruff check ."]
+        python_steps = [f"uv run ruff format --check {targets}", f"uv run ruff check {targets}"]
     else:
-        python_steps = ["uv run ruff check . --fix", "uv run ruff format .", "uv run ruff check ."]
+        python_steps = [
+            f"uv run ruff check {targets} --fix",
+            f"uv run ruff format {targets}",
+            f"uv run ruff check {targets}",
+        ]
     python_steps += ["uv run pyright", "uv run pytest"]
+    return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps]
+
+
+def _expected_frontend_steps(profile: str, task: str) -> list[str]:
+    prefix = ["npm run lint:fix"] if task == "fix" else []
     npm_steps = {
         "base": [],
-        "web": ["npm run test", "npm run typecheck", "npm run lint", "npm run build"],
+        "web": [*prefix, "npm run lint", "npm run typecheck", "npm run test", "npm run build"],
         "game": [
+            *prefix,
+            "npm run lint",
+            "npm run typecheck",
             "npm run test --if-present",
             "npm run test:e2e --if-present",
-            "npm run lint",
             "npm run build",
         ],
     }[profile]
-    return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps] + [
-        f"{step} | cwd=frontend | venv=unset" for step in npm_steps
-    ]
+    return [f"{step} | cwd=frontend | venv=unset" for step in npm_steps]
+
+
+def _expected_steps(profile: str, task: str, project_name: str) -> list[str]:
+    return _expected_python_steps(profile, task, project_name) + _expected_frontend_steps(
+        profile, task
+    )
 
 
 @pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
@@ -123,23 +162,38 @@ def test_template_exists(profile: str, task: str) -> None:
 
 def test_every_profile_uses_a_tested_template() -> None:
     # desktop has no scripts/desktop/; it ships the base scripts, covered as "base" here.
-    tested = {f"scripts/{profile}/{task}.py" for profile, task in CASES}
+    tested = {f"scripts/{profile}/{task}.py" for profile, task in CASES} | {
+        "scripts/base/dev.py",
+        "scripts/web/dev.py",
+    }
     for profile in SCAFFOLD_PROFILES.values():
         scripts = {spec.template for spec in profile.files if spec.dest.startswith("scripts/")}
         assert scripts <= tested, profile.name
+        if profile.layout == "single":
+            assert "scripts/base/dev.py" in scripts
+        else:
+            assert "scripts/web/dev.py" in scripts
     desktop = SCAFFOLD_PROFILES["desktop"].files
     assert {spec.template for spec in desktop if spec.dest.startswith("scripts/")} == {
         "scripts/base/check.py",
         "scripts/base/fix.py",
+        "scripts/base/dev.py",
     }
 
 
 # The scaffolder writes LF and the e2e tests compare generated scripts to the
 # templates byte for byte, so a Windows checkout must not convert them to CRLF.
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
-def test_template_checks_out_with_lf(profile: str, task: str) -> None:
-    path = f"src/reposeed/templates/scripts/{profile}/{task}.py"
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        *(f"scripts/{profile}/{task}.py" for profile, task in CASES),
+        "scripts/base/dev.py",
+        "scripts/web/dev.py",
+    ],
+)
+def test_template_checks_out_with_lf(rel_path: str) -> None:
+    path = f"src/reposeed/templates/{rel_path}"
     completed = subprocess.run(
         ["git", "check-attr", "eol", "--", path],
         cwd=ROOT,
@@ -182,6 +236,8 @@ def test_stops_at_first_failure(tmp_path: Path) -> None:
 
     assert completed.returncode == 3
     assert _calls(log) == _expected_steps("base", "check", project.name)[:2]
+    assert "Failed steps (1):" in completed.stderr
+    assert "> uv run ruff check . (exit 3)" in completed.stderr
 
 
 def test_missing_tool(tmp_path: Path) -> None:
@@ -205,3 +261,298 @@ def test_prints_commands(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert "> uv run ruff format --check ." in completed.stdout
     assert "> uv run pytest" in completed.stdout
+    assert "[backend]" not in completed.stdout
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_prints_directory_prefixes(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task)
+
+    assert completed.returncode == 0, completed.stderr
+    assert "[backend] > uv run pyright" in completed.stdout
+    assert "[frontend] > npm run lint" in completed.stdout
+    assert "[frontend] > npm run typecheck" in completed.stdout
+
+
+@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
+def test_help_flag(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--help",))
+
+    assert completed.returncode == 0
+    assert "usage:" in completed.stdout.lower()
+    assert "--keep-going" in completed.stdout
+    if profile == "base":
+        assert "--backend" not in completed.stdout
+        assert "--frontend" not in completed.stdout
+    else:
+        assert "--backend" in completed.stdout
+        assert "--frontend" in completed.stdout
+    assert _calls(log) == []
+
+
+@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
+def test_unknown_flag(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--does-not-exist",))
+
+    assert completed.returncode != 0
+    assert "usage:" in completed.stderr.lower()
+    assert _calls(log) == []
+
+
+def test_base_rejects_split_scope_flags(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, "base", "check")
+
+    completed = _run(bin_dir, project, "check", args=("--backend",))
+
+    assert completed.returncode != 0
+    assert "usage:" in completed.stderr.lower()
+    assert _calls(log) == []
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_scope_flags(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    backend_only = _run(bin_dir, project, task, args=("--backend",))
+    assert backend_only.returncode == 0, backend_only.stderr
+    assert _calls(log) == _expected_python_steps(profile, task, project.name)
+
+    log.write_text("", encoding="utf-8")
+    frontend_only = _run(bin_dir, project, task, args=("--frontend",))
+    assert frontend_only.returncode == 0, frontend_only.stderr
+    assert _calls(log) == _expected_frontend_steps(profile, task)
+
+    log.write_text("", encoding="utf-8")
+    both = _run(bin_dir, project, task, args=("--backend", "--frontend"))
+    assert both.returncode == 0, both.stderr
+    assert _calls(log) == _expected_steps(profile, task, project.name)
+
+
+def test_keep_going_runs_all_steps_and_prints_summary(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(
+        bin_dir,
+        project,
+        "check",
+        fail_on="uv run ruff check . ../scripts\nnpm run lint",
+        args=("--keep-going",),
+    )
+
+    assert completed.returncode == 3
+    assert _calls(log) == _expected_steps("web", "check", project.name)
+    assert "Failed steps (2):" in completed.stderr
+    assert "[backend] > uv run ruff check . ../scripts (exit 3)" in completed.stderr
+    assert "[frontend] > npm run lint (exit 3)" in completed.stderr
+
+
+def test_keep_going_missing_tool_continues(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path, tools=("npm",))
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(bin_dir, project, "check", args=("--keep-going",))
+
+    assert completed.returncode == 127
+    assert "error: 'uv' was not found on PATH" in completed.stderr
+    assert "Failed steps (4):" in completed.stderr
+    assert _calls(log) == _expected_frontend_steps("web", "check")
+
+
+def _dev_project(case_dir: Path, template_profile: str) -> Path:
+    project = case_dir / "project"
+    (project / "scripts").mkdir(parents=True)
+    (project / "backend").mkdir()
+    (project / "frontend").mkdir()
+    text = (TEMPLATES / template_profile / "dev.py").read_text(encoding="utf-8")
+    rendered = text.replace("__PACKAGE_NAME__", "demo_app").replace(
+        "__BACKEND_PACKAGE_NAME__", "demo_app_backend"
+    )
+    (project / "scripts" / "dev.py").write_text(rendered, encoding="utf-8")
+    return project
+
+
+def _dev_env(bin_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv"}
+    for name in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True, check=False
+        )
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_pid_gone(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while _pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def test_base_dev_runs_package_and_forwards_args(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py"), "--flag", "value"],
+        cwd=project / "backend",
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert _calls(log) == ["uv run python -m demo_app --flag value | cwd=project | venv=unset"]
+
+
+def test_base_dev_missing_uv(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path, tools=())
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode != 0
+    assert "error: 'uv' was not found on PATH" in completed.stderr
+    assert "Traceback" not in completed.stderr
+
+
+def test_base_dev_propagates_failure(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "base")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir, {"FAKE_FAIL_ON": "uv run python -m demo_app"}),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 3
+
+
+def test_web_dev_missing_tool_starts_nothing(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path, tools=("uv",))
+    project = _dev_project(tmp_path, "web")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode != 0
+    assert "error: 'npm' was not found on PATH" in completed.stderr
+    assert "Traceback" not in completed.stderr
+    assert _calls(log) == []
+
+
+def test_web_dev_starts_both_and_stops_sibling_on_exit(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "web")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project / "backend",
+        env=_dev_env(
+            bin_dir,
+            {
+                "FAKE_PID_DIR": str(pid_dir),
+                "FAKE_SLEEP_ON": "npm",
+                "FAKE_WAIT_FOR": "npm",
+                "FAKE_FAIL_ON": "uv run uvicorn demo_app_backend.main:app --reload",
+            },
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 3
+    assert sorted(_calls(log)) == sorted(
+        [
+            "uv run uvicorn demo_app_backend.main:app --reload | cwd=backend | venv=unset",
+            "npm run dev | cwd=frontend | venv=unset",
+        ]
+    )
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(npm_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery differs on Windows")
+def test_web_dev_sigint_terminates_both(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _dev_project(tmp_path, "web")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [sys.executable, str(project / "scripts" / "dev.py")],
+        cwd=project,
+        env=_dev_env(bin_dir, {"FAKE_PID_DIR": str(pid_dir), "FAKE_SLEEP_ON": "both"}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (pid_dir / "uv.pid").exists() and (pid_dir / "npm.pid").exists():
+                break
+            time.sleep(0.05)
+        assert (pid_dir / "uv.pid").exists()
+        assert (pid_dir / "npm.pid").exists()
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 0
+    assert "Traceback" not in stderr
+    assert len(_calls(log)) == 2
+    uv_pid = int((pid_dir / "uv.pid").read_text(encoding="utf-8"))
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(uv_pid)
+    assert _wait_for_pid_gone(npm_pid)

@@ -5,12 +5,12 @@ import pytest
 
 import reposeed.create
 from reposeed.cli import Options, _is_interactive, main, parse_args
+from reposeed.create import ScaffoldError
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError
-
-INCOMPLETE = "The project folder is incomplete; delete it and run reposeed again."
+from tests.fakes import FakeRunner
 
 
 def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -20,31 +20,67 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert parse_args([]) == Options(
         name="My App",
         python="3.12",
-        type_mode="standard",
+        type_mode="strict",
         profile="base",
         no_git=False,
         no_install_hooks=False,
         no_github_actions=False,
+        target=None,
+        keep_on_error=False,
+        force=False,
+        name_from_cwd=True,
     )
+
+
+def test_parse_args_target_defaults_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    options = parse_args(["nested/My App"])
+    assert options.target == Path("nested/My App")
+    assert options.name == "My App"
+
+
+def test_parse_args_dot_target_uses_cwd_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "demo-dir"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    options = parse_args(["."])
+    assert options.target == Path(".")
+    assert options.name == "demo-dir"
+
+
+def test_parse_args_target_with_explicit_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    options = parse_args(["my-folder", "--name", "custom-name"])
+    assert options.target == Path("my-folder")
+    assert options.name == "custom-name"
 
 
 def test_parse_args_all_options() -> None:
     options = parse_args(
         [
+            "my-app",
             "--name",
             "demo",
             "--python",
             "3.13",
             "--type-mode",
-            "strict",
+            "standard",
             "--profile",
             "desktop",
             "--no-git",
             "--no-install-hooks",
             "--no-github-actions",
+            "--keep-on-error",
+            "--force",
         ]
     )
-    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True)
+    assert options == Options(
+        "demo", "3.13", "standard", "desktop", True, True, True, Path("my-app"), True, True
+    )
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))
@@ -60,6 +96,7 @@ def test_parse_args_profiles(profile: str) -> None:
         ["-Profile", "web"],
         ["--bogus"],
         ["--prof", "web"],
+        ["a", "b"],
     ],
 )
 def test_parse_args_rejects_invalid(argv: list[str]) -> None:
@@ -80,8 +117,19 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
         parse_args(["-h"])
     assert info.value.code == 0
     out = capsys.readouterr().out
+    assert "target" in out
     assert "--no-github-actions" in out
+    assert "--keep-on-error" in out
+    assert "--force" in out
     assert "--profile {base,desktop,web,game}" in out
+    assert "Pyright type-checking strictness (from off to strict)." in out
+    assert "profiles:" in out
+    for profile in PROFILES.values():
+        assert profile.name in out
+        assert profile.summary in out
+    assert "examples:" in out
+    assert "  reposeed --profile desktop" in out
+    assert "  reposeed --profile game --python 3.13 --type-mode standard" in out
 
 
 def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -106,46 +154,31 @@ def test_main_success(monkeypatch: pytest.MonkeyPatch) -> None:
         (
             CommandError(["uv", "add", "--dev", "pytest==9.1.1"], 7),
             7,
-            f"error: 'uv add --dev pytest==9.1.1' failed with exit code 7\n{INCOMPLETE}\n",
+            "error: 'uv add --dev pytest==9.1.1' failed with exit code 7\n",
         ),
-    ],
-)
-def test_main_maps_errors(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    error: Exception,
-    code: int,
-    message: str,
-) -> None:
-    def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
-        raise error
-
-    monkeypatch.setattr(reposeed.create, "create", failing_create)
-    assert main([]) == code
-    captured = capsys.readouterr()
-    assert captured.err == message
-    assert captured.out == ""
-    assert "Traceback" not in captured.err
-
-
-@pytest.mark.parametrize(
-    ("error", "code", "message"),
-    [
-        (KeyboardInterrupt(), 130, f"{INCOMPLETE}\n"),
+        (KeyboardInterrupt(), 130, ""),
         (
             FileNotFoundError(2, "No such file or directory", "frontend"),
             1,
-            f"error: [Errno 2] No such file or directory: 'frontend'\n{INCOMPLETE}\n",
+            "error: [Errno 2] No such file or directory: 'frontend'\n",
         ),
         (
             PermissionError(13, "Permission denied"),
             1,
-            f"error: [Errno 13] Permission denied\n{INCOMPLETE}\n",
+            "error: [Errno 13] Permission denied\n",
         ),
     ],
-    ids=["interrupt", "missing-file", "permission"],
+    ids=[
+        "setup",
+        "versions",
+        "template",
+        "command",
+        "preflight-interrupt",
+        "preflight-missing-file",
+        "preflight-permission",
+    ],
 )
-def test_main_maps_interrupt_and_os_errors(
+def test_main_maps_preflight_errors_without_incomplete_hint(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error: BaseException,
@@ -160,6 +193,156 @@ def test_main_maps_interrupt_and_os_errors(
     captured = capsys.readouterr()
     assert captured.err == message
     assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert "incomplete" not in captured.err.lower()
+
+
+@pytest.mark.parametrize(
+    ("failure", "code", "expected_lines"),
+    [
+        (
+            ScaffoldError(
+                CommandError(["uv", "add", "ruff"], 7),
+                Path("/work/my-app"),
+                created_root=True,
+                cleanup_status="cleaned",
+            ),
+            7,
+            [
+                "error: 'uv add ruff' failed with exit code 7",
+                f"Cleaned up partial project directory: {Path('/work/my-app')}",
+            ],
+        ),
+        (
+            ScaffoldError(
+                KeyboardInterrupt(),
+                Path("/work/existing"),
+                created_root=False,
+                cleanup_status="cleaned",
+            ),
+            130,
+            [f"Cleaned up partial files in: {Path('/work/existing')}"],
+        ),
+        (
+            ScaffoldError(
+                PermissionError(13, "Permission denied"),
+                Path("/work/my-app"),
+                created_root=True,
+                cleanup_status="kept",
+            ),
+            1,
+            [
+                "error: [Errno 13] Permission denied",
+                f"Partial files remain at {Path('/work/my-app')} (--keep-on-error was set).",
+            ],
+        ),
+        (
+            ScaffoldError(
+                CommandError(["uv", "init"], 2),
+                Path("/work/my-app"),
+                created_root=True,
+                cleanup_status="failed",
+                cleanup_error=PermissionError(13, "file locked"),
+            ),
+            2,
+            [
+                "error: 'uv init' failed with exit code 2",
+                (
+                    f"Partial files remain at {Path('/work/my-app')} "
+                    "(cleanup failed: [Errno 13] file locked). "
+                    f"Remove {Path('/work/my-app')} before retrying."
+                ),
+            ],
+        ),
+        (
+            ScaffoldError(
+                CommandError(["uv", "init"], 2),
+                Path("/work/existing"),
+                created_root=False,
+                cleanup_status="failed",
+                cleanup_error=PermissionError(13, "file locked"),
+            ),
+            2,
+            [
+                "error: 'uv init' failed with exit code 2",
+                (
+                    f"Partial files remain in {Path('/work/existing')} "
+                    "(cleanup failed: [Errno 13] file locked). "
+                    f"Remove the created files inside {Path('/work/existing')} "
+                    "or run reposeed --force before retrying."
+                ),
+            ],
+        ),
+    ],
+    ids=[
+        "cleaned-new-dir",
+        "cleaned-existing-dir-interrupt",
+        "kept-on-error",
+        "cleanup-failed-new-dir",
+        "cleanup-failed-existing-dir",
+    ],
+)
+def test_main_reports_scaffold_recovery_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: ScaffoldError,
+    code: int,
+    expected_lines: list[str],
+) -> None:
+    def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise failure
+
+    monkeypatch.setattr(reposeed.create, "create", failing_create)
+    assert main([]) == code
+    captured = capsys.readouterr()
+    assert captured.err == "\n".join(expected_lines) + "\n"
+    assert captured.out == ""
+    assert "delete it" not in captured.err.lower()
+
+
+@pytest.mark.parametrize(
+    ("profile", "tool", "error", "expected_code"),
+    [
+        ("base", "uv", KeyboardInterrupt(), 130),
+        ("base", "uv", PermissionError(13, "cannot execute uv"), 1),
+        ("web", "node", KeyboardInterrupt(), 130),
+        ("web", "node", OSError("cannot execute node"), 1),
+    ],
+    ids=["uv-interrupt", "uv-oserror", "node-interrupt", "node-oserror"],
+)
+def test_main_preflight_tool_check_errors_have_no_incomplete_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    tool: str,
+    error: BaseException,
+    expected_code: int,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    class FailingPreflightRunner(FakeRunner):
+        def output(self, command: list[str] | tuple[str, ...]) -> str:  # type: ignore[override]
+            if command[0] == tool:
+                raise error
+            return super().output(command)
+
+    monkeypatch.setattr(
+        reposeed.cli, "SubprocessRunner", lambda: FailingPreflightRunner(workspace / "my-app")
+    )
+    code = main(["my-app", "--profile", profile])
+    assert code == expected_code
+    assert not (workspace / "my-app").exists()
+    captured = capsys.readouterr()
+    assert "incomplete" not in captured.err.lower()
+    assert "partial" not in captured.err.lower()
+    assert "cleaned" not in captured.err.lower()
+    if isinstance(error, KeyboardInterrupt):
+        assert captured.err == ""
+    else:
+        assert captured.err == f"error: {error}\n"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot delete the current folder")
@@ -182,7 +365,7 @@ def test_main_reports_missing_working_folder(
     captured = capsys.readouterr()
     assert captured.err.startswith("error: [Errno 2] ")
     assert captured.err.count("\n") == 1
-    assert INCOMPLETE not in captured.err
+    assert "incomplete" not in captured.err.lower()
     assert captured.out == ""
 
 
@@ -220,11 +403,15 @@ def test_parse_args_bypass_flags(
     assert parse_args([flag]) == Options(
         name="demo",
         python="3.12",
-        type_mode="standard",
+        type_mode="strict",
         profile="base",
         no_git=False,
         no_install_hooks=False,
         no_github_actions=False,
+        target=None,
+        keep_on_error=False,
+        force=False,
+        name_from_cwd=True,
     )
 
 
@@ -258,17 +445,21 @@ def test_main_tty_accepts_defaults_on_empty_input(
         Options(
             name="My App",
             python="3.12",
-            type_mode="standard",
+            type_mode="strict",
             profile="base",
             no_git=False,
             no_install_hooks=False,
             no_github_actions=False,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
         )
     ]
     out = capsys.readouterr().out
     for profile_name, spec in PROFILES.items():
         assert profile_name in out
-        assert spec.description in out
+        assert spec.summary in out
     assert "Summary:" in out
 
 
@@ -297,6 +488,10 @@ def test_main_tty_custom_selections(
             no_git=True,
             no_install_hooks=True,
             no_github_actions=True,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
         )
     ]
 
@@ -342,6 +537,10 @@ def test_main_tty_reprompts_on_invalid_inputs(
             no_git=False,
             no_install_hooks=False,
             no_github_actions=False,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
         )
     ]
     out = capsys.readouterr().out
@@ -447,5 +646,5 @@ def test_main_tty_cancel_during_prompts(
 
     assert main([]) == 130
     captured = capsys.readouterr()
-    assert INCOMPLETE not in captured.err
+    assert "incomplete" not in captured.err.lower()
     assert captured.err == ""

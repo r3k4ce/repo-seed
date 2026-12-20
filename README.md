@@ -46,9 +46,9 @@ See [Usage](#usage) for the full option list.
 
 - **`uv`** for Python packaging and dependency management
 - **Ruff** for linting and formatting
-- **Pyright** for static type checking (mode configurable via `--type-mode`)
+- **Pyright** for static type checking (defaults to `strict`; configurable via `--type-mode`)
 - **pytest** with coverage (branch coverage, 80% fail-under)
-- **Cross-platform check/fix scripts** (`uv run scripts/check.py`, `uv run scripts/fix.py`) that work the same on Linux and Windows
+- **Cross-platform runner and check/fix scripts** (`uv run scripts/dev.py`, `uv run scripts/check.py`, `uv run scripts/fix.py`) that work the same on Linux and Windows
 - **GitHub Actions** workflow at `.github/workflows/ci.yml`
 - **Pre-commit and pre-push hooks** via `pre-commit`
 - **Exact, tested dependency versions** from [`versions.env`](src/reposeed/versions.env), so every
@@ -81,18 +81,15 @@ The commands are the same on Linux and Windows:
 # 1. Install the reposeed command from GitHub
 uv tool install git+https://github.com/r3k4ce/repo-seed
 
-# 2. Create an empty project folder and enter it
-mkdir my-app
+# 2. Scaffold a new project directory
+reposeed my-app
+
+# 3. Enter it and run the generated checks
 cd my-app
-
-# 3. Run the scaffolder (guides you through profile and options in a terminal;
-#    pass --defaults or --no-input to skip prompts)
-reposeed
-
-# 4. Run the generated checks
 uv run scripts/check.py
 ```
 
+You can also create an empty folder yourself, `cd` into it, and run `reposeed` with no arguments.
 In an interactive terminal with no flags, `reposeed` walks you through choosing a project name, profile, Python version, Pyright mode, and optional toggles (press Enter to accept any shown default). Pass `--defaults` or `--no-input`—or any explicit flag—for non-interactive and scripted runs, which default to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
 
 ## Demo
@@ -104,7 +101,7 @@ output of `uv` and `pre-commit` is shortened to `...`.
 $ mkdir -p ~/Code/demo-app
 $ cd ~/Code/demo-app
 $ reposeed
-Creating Python project: demo-app (demo_app, Python 3.12, pyright standard, profile base)
+Creating Python project: demo-app (demo_app, Python 3.12, pyright strict, profile base)
 Initialized project `demo-app`
 Adding dev tooling...
 ...
@@ -127,9 +124,11 @@ The new project, without `.git/` and `.venv/`:
 |       `-- ci.yml
 |-- scripts/
 |   |-- check.py
+|   |-- dev.py
 |   `-- fix.py
 |-- src/demo_app/
-|   `-- __init__.py
+|   |-- __init__.py
+|   `-- __main__.py
 |-- tests/
 |   `-- test_smoke.py
 |-- .editorconfig
@@ -189,28 +188,31 @@ and `~/.local/share/reposeed`. On Windows, delete
 
 ### Run
 
-Run `reposeed` from the empty project folder:
+Run `reposeed` with a target folder path, or with no path inside an empty folder:
 
 ```bash
+reposeed my-app
 reposeed                              # interactive setup wizard in a terminal
 reposeed --defaults                   # non-interactive with default options
 reposeed --no-input                   # non-interactive alias for --defaults
-reposeed --name my-app
-reposeed --profile desktop
-reposeed --profile web
-reposeed --profile game --python 3.13 --type-mode strict
-reposeed --no-git --no-install-hooks --no-github-actions
+reposeed my-app --profile desktop
+reposeed --name custom-name --profile web
+reposeed my-game --profile game --python 3.13 --type-mode standard
+reposeed my-app --no-git --no-install-hooks --no-github-actions
 ```
 
-Options (the same on every OS):
+Arguments and options (the same on every OS):
 
-* `--name`: project name. Defaults to the current directory name.
+* `target` (optional positional): target project directory. Defaults to the current directory.
+* `--name`: project name. Defaults to the target directory name.
 * `--python`: Python version for `uv init`. Defaults to `3.12`.
-* `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `standard`.
+* `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `strict`.
 * `--profile`: scaffold profile: `base`, `desktop`, `web`, or `game`. Defaults to `base`.
 * `--no-git`: skip git initialization.
 * `--no-install-hooks`: skip pre-commit and pre-push hook installation.
 * `--no-github-actions`: skip GitHub Actions workflow generation.
+* `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
+* `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths.
 * `--defaults`: use default options without interactive prompts.
 * `--no-input`: disable interactive prompts and use default options.
 * `--version`: print the RepoSeed version.
@@ -228,11 +230,12 @@ not accepted.
 |-- tests/
 |-- scripts/
 |   |-- check.py
+|   |-- dev.py
 |   `-- fix.py
 `-- pyproject.toml
 ```
 
-Entrypoint: Python package in `src/<package>/`. Check with `uv run scripts/check.py`, the same command on every platform and profile.
+Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). Check with `uv run scripts/check.py`, the same command on every platform and profile.
 
 ### `desktop`
 
@@ -248,7 +251,7 @@ Entrypoint: Python package in `src/<package>/`. Check with `uv run scripts/check
 `-- pyproject.toml
 ```
 
-Entrypoint: `uv run python -m <package>`. UI starts in `src/<package>/ui/`.
+Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). UI starts in `src/<package>/ui/`.
 
 ### `web`
 
@@ -265,7 +268,7 @@ Entrypoint: `uv run python -m <package>`. UI starts in `src/<package>/ui/`.
 `-- scripts/
 ```
 
-Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; React app in `frontend/src/`.
+Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; React app in `frontend/src/`.
 
 ### `game`
 
@@ -285,7 +288,7 @@ Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; React app i
 `-- scripts/
 ```
 
-Entrypoints: FastAPI app in `backend/src/<package>_backend/main.py`; Phaser scene code in `frontend/src/game/`.
+Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; Phaser scene code in `frontend/src/game/`.
 
 ## Keeping it reliable
 
@@ -314,10 +317,6 @@ uv run pytest                                # unit, snapshot and wheel tests
 REPOSEED_E2E_GAME=1 uv run pytest -m e2e     # real scaffolds of every profile
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
-
-`new-project.ps1` remains in the repository only temporarily, as a reference
-that CI compares the `desktop` profile against. It is not an entry point; use
-`reposeed`.
 
 ## Non-goals
 
