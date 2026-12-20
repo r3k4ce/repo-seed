@@ -45,6 +45,7 @@ class Profile:
     """
 
     name: str
+    description: str
     layout: Literal["single", "split"]
     header: str
     uv_adds: tuple[UvAdd, ...]
@@ -87,6 +88,7 @@ SINGLE_UV_ADDS = (
 
 BASE = Profile(
     name="base",
+    description="Python package with src/ layout, tests, checks, and CI",
     layout="single",
     header=SINGLE_HEADER,
     uv_adds=SINGLE_UV_ADDS,
@@ -109,6 +111,7 @@ BASE = Profile(
 DESKTOP = replace(
     BASE,
     name="desktop",
+    description="Base profile plus a PySide6 starter window",
     uv_adds=(*SINGLE_UV_ADDS, UvAdd(dev=False, pins=("PY_PYSIDE6",))),
     files=(
         *SINGLE_SHARED_FILES,
@@ -143,6 +146,7 @@ SPLIT_SHARED_FILES = (
 
 WEB = Profile(
     name="web",
+    description="FastAPI backend with a Vite + React + TypeScript frontend",
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ "
@@ -180,6 +184,7 @@ WEB = Profile(
 
 GAME = Profile(
     name="game",
+    description="FastAPI backend with a Vite + TypeScript + Phaser frontend and Playwright test",
     layout="split",
     header=(
         "Creating __PROFILE__ project: __PROJECT_NAME__ (FastAPI backend, Phaser game frontend)"

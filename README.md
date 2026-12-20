@@ -85,14 +85,15 @@ uv tool install git+https://github.com/r3k4ce/repo-seed
 mkdir my-app
 cd my-app
 
-# 3. Run the scaffolder
+# 3. Run the scaffolder (guides you through profile and options in a terminal;
+#    pass --defaults or --no-input to skip prompts)
 reposeed
 
 # 4. Run the generated checks
 uv run scripts/check.py
 ```
 
-Defaults to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
+In an interactive terminal with no flags, `reposeed` walks you through choosing a project name, profile, Python version, Pyright mode, and optional toggles (press Enter to accept any shown default). Pass `--defaults` or `--no-input`—or any explicit flag—for non-interactive and scripted runs, which default to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
 
 ## Demo
 
@@ -191,7 +192,9 @@ and `~/.local/share/reposeed`. On Windows, delete
 Run `reposeed` from the empty project folder:
 
 ```bash
-reposeed
+reposeed                              # interactive setup wizard in a terminal
+reposeed --defaults                   # non-interactive with default options
+reposeed --no-input                   # non-interactive alias for --defaults
 reposeed --name my-app
 reposeed --profile desktop
 reposeed --profile web
@@ -208,6 +211,8 @@ Options (the same on every OS):
 * `--no-git`: skip git initialization.
 * `--no-install-hooks`: skip pre-commit and pre-push hook installation.
 * `--no-github-actions`: skip GitHub Actions workflow generation.
+* `--defaults`: use default options without interactive prompts.
+* `--no-input`: disable interactive prompts and use default options.
 * `--version`: print the RepoSeed version.
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are

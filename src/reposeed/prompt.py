@@ -1,0 +1,105 @@
+"""Interactive terminal setup wizard using only the Python standard library."""
+
+import re
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+from reposeed.profiles import PROFILES
+
+if TYPE_CHECKING:
+    from reposeed.cli import Options
+
+_PYTHON_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
+
+
+def _prompt_text(label: str, default: str) -> str:
+    raw = input(f"{label} [{default}]: ").strip()
+    return raw if raw else default
+
+
+def _prompt_choice(label: str, choices: Sequence[str], default: str) -> str:
+    options_str = "/".join(choices)
+    valid = {choice.lower(): choice for choice in choices}
+    while True:
+        raw = input(f"{label} ({options_str}) [{default}]: ").strip()
+        if not raw:
+            return default
+        chosen = valid.get(raw.lower())
+        if chosen is not None:
+            return chosen
+        print(f"Invalid choice '{raw}'. Choose one of: {', '.join(choices)}.")
+
+
+def _prompt_python(default: str) -> str:
+    while True:
+        raw = input(f"Python version [{default}]: ").strip()
+        if not raw:
+            return default
+        if _PYTHON_VERSION_RE.fullmatch(raw):
+            return raw
+        print(f"Invalid Python version '{raw}'. Expected format like 3.12 or 3.12.5.")
+
+
+def _prompt_bool(label: str, *, default: bool) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        raw = input(f"{label} [{hint}]: ").strip().lower()
+        if not raw:
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("Please answer 'y' or 'n'.")
+
+
+def _format_bool(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options | None":
+    """Prompt the user step-by-step for scaffold options and confirm before running.
+
+    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
+    """
+    name = _prompt_text("Project name", defaults.name)
+
+    print("\nAvailable profiles:")
+    width = max(len(profile_name) for profile_name in PROFILES)
+    for profile_name, spec in PROFILES.items():
+        print(f"  {profile_name:<{width}}  {spec.description}")
+
+    profile = _prompt_choice("Profile", tuple(PROFILES), defaults.profile)
+    python = _prompt_python(defaults.python)
+    type_mode = _prompt_choice("Pyright type mode", type_modes, defaults.type_mode)
+
+    use_git = _prompt_bool("Initialize git repository?", default=not defaults.no_git)
+    install_hooks = _prompt_bool("Install pre-commit hooks?", default=not defaults.no_install_hooks)
+    github_actions = _prompt_bool(
+        "Generate GitHub Actions workflow?", default=not defaults.no_github_actions
+    )
+
+    chosen = replace(
+        defaults,
+        name=name,
+        python=python,
+        type_mode=type_mode,
+        profile=profile,
+        no_git=not use_git,
+        no_install_hooks=not install_hooks,
+        no_github_actions=not github_actions,
+    )
+
+    print("\nSummary:")
+    print(f"  Project name:   {chosen.name}")
+    print(f"  Profile:        {chosen.profile}")
+    print(f"  Python version: {chosen.python}")
+    print(f"  Pyright mode:   {chosen.type_mode}")
+    print(f"  Git init:       {_format_bool(not chosen.no_git)}")
+    print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
+    print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
+
+    if not _prompt_bool("\nProceed with scaffolding?", default=True):
+        return None
+    return chosen

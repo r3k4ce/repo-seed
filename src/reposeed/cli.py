@@ -8,11 +8,15 @@ from pathlib import Path
 
 from reposeed import __version__
 from reposeed.profiles import PROFILES
+from reposeed.prompt import prompt_options
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
 
 TYPE_MODES = ("off", "basic", "standard", "strict")
+DEFAULT_PYTHON = "3.12"
+DEFAULT_TYPE_MODE = "standard"
+DEFAULT_PROFILE = "base"
 
 
 @dataclass(frozen=True)
@@ -34,19 +38,21 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--name", help="Project name. Defaults to the current directory name.")
     parser.add_argument(
-        "--python", default="3.12", help="Python version for uv init. Defaults to 3.12."
+        "--python",
+        default=None,
+        help=f"Python version for uv init. Defaults to {DEFAULT_PYTHON}.",
     )
     parser.add_argument(
         "--type-mode",
         choices=TYPE_MODES,
-        default="standard",
-        help="Pyright mode. Defaults to standard.",
+        default=None,
+        help=f"Pyright mode. Defaults to {DEFAULT_TYPE_MODE}.",
     )
     parser.add_argument(
         "--profile",
         choices=tuple(PROFILES),
-        default="base",
-        help="Scaffold profile. Defaults to base.",
+        default=None,
+        help=f"Scaffold profile. Defaults to {DEFAULT_PROFILE}.",
     )
     parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
     parser.add_argument(
@@ -59,22 +65,59 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip GitHub Actions workflow generation.",
     )
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Use default options without interactive prompts.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive prompts and use default options.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
 
+def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options:
+    name: str | None = namespace.name
+    python: str | None = namespace.python
+    type_mode: str | None = namespace.type_mode
+    profile: str | None = namespace.profile
+    return Options(
+        name=name if name is not None else cwd.name,
+        python=python if python is not None else DEFAULT_PYTHON,
+        type_mode=type_mode if type_mode is not None else DEFAULT_TYPE_MODE,
+        profile=profile if profile is not None else DEFAULT_PROFILE,
+        no_git=bool(namespace.no_git),
+        no_install_hooks=bool(namespace.no_install_hooks),
+        no_github_actions=bool(namespace.no_github_actions),
+    )
+
+
+def _should_prompt(namespace: argparse.Namespace) -> bool:
+    if namespace.defaults or namespace.no_input:
+        return False
+    return not any(
+        (
+            namespace.name is not None,
+            namespace.python is not None,
+            namespace.type_mode is not None,
+            namespace.profile is not None,
+            namespace.no_git,
+            namespace.no_install_hooks,
+            namespace.no_github_actions,
+        )
+    )
+
+
+def _is_interactive() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
 def parse_args(argv: Sequence[str] | None = None) -> Options:
     namespace = _parser().parse_args(argv)
-    name: str | None = namespace.name
-    return Options(
-        name=name if name is not None else Path.cwd().name,
-        python=namespace.python,
-        type_mode=namespace.type_mode,
-        profile=namespace.profile,
-        no_git=namespace.no_git,
-        no_install_hooks=namespace.no_install_hooks,
-        no_github_actions=namespace.no_github_actions,
-    )
+    return _options_from_namespace(namespace, Path.cwd())
 
 
 INCOMPLETE = "The project folder is incomplete; delete it and run reposeed again."
@@ -92,9 +135,16 @@ def _fail(code: int, error: BaseException | None = None, *, incomplete: bool = F
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
-        options = parse_args(argv)
+        namespace = _parser().parse_args(argv)
         cwd, home = Path.cwd(), Path.home()
-    except KeyboardInterrupt:
+        options = _options_from_namespace(namespace, cwd)
+        if _should_prompt(namespace) and _is_interactive():
+            prompted = prompt_options(options, TYPE_MODES)
+            if prompted is None:
+                print("Aborted.")
+                return 130
+            options = prompted
+    except (KeyboardInterrupt, EOFError):
         return 130
     except OSError as error:
         return _fail(1, error)
