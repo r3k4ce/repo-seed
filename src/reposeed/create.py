@@ -53,7 +53,7 @@ _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         ),
     ),
     "pre_push": (
-        "Installing pre-push hook...",
+        "Installing pre-commit and pre-push hooks...",
         (
             (
                 "uv",
@@ -62,6 +62,8 @@ _HOOKS: dict[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
                 "run",
                 "pre-commit",
                 "install",
+                "--hook-type",
+                "pre-commit",
                 "--hook-type",
                 "pre-push",
             ),
