@@ -34,11 +34,11 @@ jobs:
 
       - name: Ruff format check
         working-directory: backend
-        run: uv run --locked ruff format --check .
+        run: uv run --locked ruff format --check . ../scripts
 
       - name: Ruff lint
         working-directory: backend
-        run: uv run --locked ruff check .
+        run: uv run --locked ruff check . ../scripts
 
       - name: Pyright
         working-directory: backend
@@ -72,6 +72,14 @@ jobs:
             npx playwright install --with-deps chromium
           fi
 
+      - name: Frontend lint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Frontend typecheck
+        working-directory: frontend
+        run: npm run typecheck
+
       - name: Frontend test
         working-directory: frontend
         run: npm run test --if-present
@@ -79,10 +87,6 @@ jobs:
       - name: Frontend browser test
         working-directory: frontend
         run: npm run test:e2e --if-present
-
-      - name: Frontend lint
-        working-directory: frontend
-        run: npm run lint
 
       - name: Frontend build
         working-directory: frontend

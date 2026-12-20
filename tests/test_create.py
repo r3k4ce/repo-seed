@@ -309,7 +309,7 @@ WEB_CALLS = [
     WEB_RUNTIME_ADD,
     WEB_DEV_ADD,
     "npm install --no-audit --legacy-peer-deps | frontend",
-    "uv --project backend run pre-commit install --hook-type pre-push | .",
+    "uv --project backend run pre-commit install --hook-type pre-commit --hook-type pre-push | .",
 ]
 
 
@@ -325,7 +325,7 @@ def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "Adding backend runtime dependencies...\n"
         "Adding backend dev tooling...\n"
         "Installing frontend dependencies...\n"
-        "Installing pre-push hook...\n"
+        "Installing pre-commit and pre-push hooks...\n"
         "\n"
         "Done. Next:\n"
         "  uv run scripts/check.py\n"
@@ -413,6 +413,7 @@ def test_web_files(tmp_path: Path) -> None:
     assert 'target-version = "py313"' in pyproject
     assert 'typeCheckingMode = "strict"' in pyproject
     assert 'pythonVersion = "3.13"' in pyproject
+    assert 'include = ["src", "tests", "../scripts"]' in pyproject
     assert (project / ".gitignore").read_text(encoding="utf-8").startswith("# Python\n")
     assert (
         (project / "backend/tests/test_health.py")
@@ -421,6 +422,7 @@ def test_web_files(tmp_path: Path) -> None:
     )
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
+    assert '"lint:fix": "eslint . --fix",' in package
     assert f'"node": ">={VERSIONS["NODE_MIN"]}"' in package
     assert f'"react": "{VERSIONS["NPM_REACT"]}",' in package
     assert '<script type="module" src="/src/main.tsx"></script>' in (
@@ -463,7 +465,7 @@ def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
         "Adding backend dev tooling...\n"
         "Installing frontend dependencies...\n"
         "Installing Playwright Chromium...\n"
-        "Installing pre-push hook...\n"
+        "Installing pre-commit and pre-push hooks...\n"
         "\n"
         "Done. Next:\n"
         "  uv run scripts/check.py\n"
@@ -522,6 +524,7 @@ def test_game_files(tmp_path: Path) -> None:
     ]
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
+    assert '"lint:fix": "eslint . --fix",' in package
     assert '"phaser": "' in package
     assert '"@playwright/test": "' in package
     assert "__" not in package
@@ -539,6 +542,8 @@ def test_game_files(tmp_path: Path) -> None:
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "Install Playwright Chromium" in ci
     assert "require('./package.json').scripts['test:e2e']" in ci
+    assert "Frontend typecheck" in ci
+    assert ci.index("npm run lint") < ci.index("npm run typecheck") < ci.index("npm run test:e2e")
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/game/check.py"
     )
