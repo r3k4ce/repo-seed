@@ -1,8 +1,9 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import App from "./App";
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
 });
 
@@ -16,7 +17,10 @@ test("renders backend health status", async () => {
 
   render(<App />);
 
-  expect(await screen.findByText("Backend: demo ok")).toBeInTheDocument();
+  const status = await screen.findByRole("status");
+  expect(status).toHaveAttribute("aria-live", "polite");
+  expect(status).toHaveAttribute("aria-atomic", "true");
+  expect(await screen.findByText("Backend: demo ok")).toBe(status);
 });
 
 test("renders offline status when backend health fails", async () => {
@@ -29,5 +33,8 @@ test("renders offline status when backend health fails", async () => {
 
   render(<App />);
 
-  expect(await screen.findByText("Backend: __PROJECT_NAME__ offline")).toBeInTheDocument();
+  const status = await screen.findByRole("status");
+  expect(status).toHaveAttribute("aria-live", "polite");
+  expect(status).toHaveAttribute("aria-atomic", "true");
+  expect(await screen.findByText("Backend: __PROJECT_NAME__ offline")).toBe(status);
 });

@@ -285,7 +285,7 @@ def _write_files(
     options: "Options",
     context: Mapping[str, str],
     root: Path,
-    tracker: RollbackTracker,
+    tracker: RollbackTracker | None,
     *,
     dest_predicate: Callable[[str], bool] | None = None,
 ) -> None:
@@ -297,7 +297,8 @@ def _write_files(
             continue
         text = render(read_template(spec.template), context, source=spec.template)
         path = root / dest
-        tracker.backup(path)
+        if tracker is not None:
+            tracker.backup(path)
         if spec.mode == "append":
             append_file(path, text)
         else:
@@ -476,25 +477,13 @@ def _missing_dirs(root: Path) -> list[Path]:
 
 
 def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
-    if created_dirs:
-        if root.exists():
-            _remove_tree(root)
-        for parent in created_dirs[1:]:
-            if parent.exists():
-                parent.rmdir()
+    if not created_dirs:
         return
-
-    if not root.is_dir():
-        return
-    first_error: OSError | None = None
-    for entry in list(root.iterdir()):
-        try:
-            _remove_tree(entry)
-        except OSError as error:
-            if first_error is None:
-                first_error = error
-    if first_error is not None:
-        raise first_error
+    if root.exists():
+        _remove_tree(root)
+    for parent in created_dirs[1:]:
+        if parent.exists():
+            parent.rmdir()
 
 
 def _done_message(
@@ -565,11 +554,13 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.force and not created_root:
             cleanup_incomplete(root, profile.fresh_paths)
 
-        tracker = RollbackTracker(root)
-        tracker.start()
-        _backup_known_files(profile, options, context, root, tracker)
+        if not created_root:
+            tracker = RollbackTracker(root)
+            tracker.start()
+            _backup_known_files(profile, options, context, root, tracker)
         _init_python(profile, options, context["PROJECT_NAME"], runner, root)
-        tracker.sync()
+        if tracker is not None:
+            tracker.sync()
         if profile.layout == "split":
             frontend_prefix = f"{FRONTEND}/"
             _write_files(
@@ -580,9 +571,11 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
                 tracker,
                 dest_predicate=lambda dest: dest.startswith(frontend_prefix),
             )
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
             _install_split_dependencies(profile, versions, runner, root)
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
             _write_files(
                 profile,
                 options,
@@ -591,15 +584,17 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
                 tracker,
                 dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
             )
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
         else:
             _install_backend(profile, versions, runner, root, tracker=tracker)
             _write_files(profile, options, context, root, tracker)
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
             _install_frontend(profile, runner, root)
-            tracker.sync()
+            if tracker is not None:
+                tracker.sync()
         _install_hooks(profile, options, runner, root)
-        tracker.sync()
     except (
         CommandError,
         KeyboardInterrupt,
@@ -637,5 +632,6 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
             cleanup_error=cleanup_error,
         ) from error
 
-    tracker.commit()
+    if tracker is not None:
+        tracker.commit()
     _say(f"\n{_done_message(profile, context, options, root, cwd)}")

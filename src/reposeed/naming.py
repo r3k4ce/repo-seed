@@ -30,8 +30,3 @@ def parse_ruff_target(python: str) -> str | None:
     if match is None:
         return None
     return f"py{match.group(1)}{match.group(2)}"
-
-
-def ruff_target(python: str) -> str:
-    """Map a Python version such as ``3.13`` to a ruff target such as ``py313``."""
-    return parse_ruff_target(python) or DEFAULT_RUFF_TARGET
