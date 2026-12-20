@@ -4,10 +4,11 @@ import keyword
 import os
 import stat
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from reposeed.naming import (
     DEFAULT_PROJECT_NAME,
@@ -255,18 +256,47 @@ def _uv_add_command(add: UvAdd, versions: Mapping[str, str], *, frozen: bool = F
     ]
 
 
+@runtime_checkable
+class _PrefixedRunner(Protocol):
+    def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None: ...
+
+
+@runtime_checkable
+class _TerminableRunner(Protocol):
+    def terminate_active(self) -> None: ...
+
+
+def _run_command(
+    runner: Runner, command: Sequence[str], cwd: Path, *, prefix: str | None = None
+) -> None:
+    if prefix is not None and isinstance(runner, _PrefixedRunner):
+        runner.run_prefixed(command, cwd, prefix)
+        return
+    runner.run(command, cwd)
+
+
+def _terminate_active(runner: Runner) -> None:
+    if isinstance(runner, _TerminableRunner):
+        runner.terminate_active()
+
+
 def _write_files(
     profile: Profile,
     options: "Options",
     context: Mapping[str, str],
     root: Path,
     tracker: RollbackTracker,
+    *,
+    dest_predicate: Callable[[str], bool] | None = None,
 ) -> None:
     for spec in profile.files:
         if spec.when == "github_actions" and options.no_github_actions:
             continue
+        dest = render(spec.dest, context, source=spec.dest)
+        if dest_predicate is not None and not dest_predicate(dest):
+            continue
         text = render(read_template(spec.template), context, source=spec.template)
-        path = root / render(spec.dest, context, source=spec.dest)
+        path = root / dest
         tracker.backup(path)
         if spec.mode == "append":
             append_file(path, text)
@@ -313,14 +343,103 @@ def _init_python(
             runner.run(["git", "init"], root)
 
 
-def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
+def _install_backend(
+    profile: Profile,
+    versions: Mapping[str, str],
+    runner: Runner,
+    root: Path,
+    *,
+    tracker: RollbackTracker | None = None,
+    prefix: str | None = None,
+    announce: bool = True,
+) -> None:
+    python_dir = _python_dir(profile, root)
+    last_uv_add = len(profile.uv_adds) - 1
+    for index, add in enumerate(profile.uv_adds):
+        if announce and add.message:
+            _say(add.message)
+        _run_command(
+            runner,
+            _uv_add_command(add, versions, frozen=index < last_uv_add),
+            python_dir,
+            prefix=prefix,
+        )
+        if tracker is not None:
+            tracker.sync()
+
+
+def _install_frontend(
+    profile: Profile,
+    runner: Runner,
+    root: Path,
+    *,
+    prefix: str | None = None,
+    announce: bool = True,
+) -> None:
     frontend = root / FRONTEND
     if profile.npm_install:
+        if announce:
+            _say("Installing frontend dependencies...")
+        _run_command(
+            runner, ["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend, prefix=prefix
+        )
+    if profile.playwright:
+        if announce:
+            _say("Installing Playwright Chromium...")
+        _run_command(
+            runner, ["npm", "exec", "playwright", "install", "chromium"], frontend, prefix=prefix
+        )
+
+
+def _install_split_dependencies(
+    profile: Profile,
+    versions: Mapping[str, str],
+    runner: Runner,
+    root: Path,
+) -> None:
+    for add in profile.uv_adds:
+        if add.message:
+            _say(add.message)
+    if profile.npm_install:
         _say("Installing frontend dependencies...")
-        runner.run(["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend)
     if profile.playwright:
         _say("Installing Playwright Chromium...")
-        runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        backend_future = executor.submit(
+            _install_backend,
+            profile,
+            versions,
+            runner,
+            root,
+            prefix=BACKEND,
+            announce=False,
+        )
+        frontend_future = executor.submit(
+            _install_frontend,
+            profile,
+            runner,
+            root,
+            prefix=FRONTEND,
+            announce=False,
+        )
+        ordered: tuple[Future[None], Future[None]] = (backend_future, frontend_future)
+        pending: set[Future[None]] = set(ordered)
+        first_error: BaseException | None = None
+        try:
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in ordered:
+                    if future in done and first_error is None:
+                        exc = future.exception()
+                        if exc is not None:
+                            first_error = exc
+        except KeyboardInterrupt:
+            _terminate_active(runner)
+            wait(ordered)
+            raise
+    if first_error is not None:
+        raise first_error
 
 
 def _unlink_file(path: Path) -> None:
@@ -451,18 +570,34 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         _backup_known_files(profile, options, context, root, tracker)
         _init_python(profile, options, context["PROJECT_NAME"], runner, root)
         tracker.sync()
-        python_dir = _python_dir(profile, root)
-        last_uv_add = len(profile.uv_adds) - 1
-        for index, add in enumerate(profile.uv_adds):
-            if add.message:
-                _say(add.message)
-            runner.run(_uv_add_command(add, versions, frozen=index < last_uv_add), python_dir)
+        if profile.layout == "split":
+            frontend_prefix = f"{FRONTEND}/"
+            _write_files(
+                profile,
+                options,
+                context,
+                root,
+                tracker,
+                dest_predicate=lambda dest: dest.startswith(frontend_prefix),
+            )
             tracker.sync()
-
-        _write_files(profile, options, context, root, tracker)
-        tracker.sync()
-        _install_frontend(profile, runner, root)
-        tracker.sync()
+            _install_split_dependencies(profile, versions, runner, root)
+            tracker.sync()
+            _write_files(
+                profile,
+                options,
+                context,
+                root,
+                tracker,
+                dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
+            )
+            tracker.sync()
+        else:
+            _install_backend(profile, versions, runner, root, tracker=tracker)
+            _write_files(profile, options, context, root, tracker)
+            tracker.sync()
+            _install_frontend(profile, runner, root)
+            tracker.sync()
         _install_hooks(profile, options, runner, root)
         tracker.sync()
     except (
