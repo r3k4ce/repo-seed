@@ -1,16 +1,22 @@
 """External tool access: command runner, lookup and version checks."""
 
 import contextlib
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
+import time
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
 _VERSION = re.compile(r"\d+(?:\.\d+)+")
+_ERROR_TAIL_LINES = 25
+_TERMINATE_GRACE_SECONDS = 0.5
 
 
 class SetupError(Exception):
@@ -20,9 +26,15 @@ class SetupError(Exception):
 class CommandError(Exception):
     """An external command exited with a non-zero status."""
 
-    def __init__(self, command: Sequence[str], code: int) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        code: int,
+        output_tail: Sequence[str] = (),
+    ) -> None:
         self.command = tuple(command)
         self.code = code
+        self.output_tail = tuple(output_tail)
         super().__init__(f"'{' '.join(self.command)}' failed with exit code {code}")
 
 
@@ -47,6 +59,101 @@ def _write_stdout(text: str) -> None:
     sys.stdout.flush()
 
 
+def _spawn_prefixed(argv: Sequence[str], cwd: Path) -> subprocess.Popen[str]:
+    if sys.platform == "win32":
+        return subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    return subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+
+
+def _pgroup_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _proc_tree_alive(proc: subprocess.Popen[str]) -> bool:
+    return proc.poll() is None or _pgroup_alive(proc.pid)
+
+
+def _signal_tree(proc: subprocess.Popen[str], *, force: bool) -> None:
+    if sys.platform == "win32":
+        args = ["taskkill", "/PID", str(proc.pid), "/T"]
+        if force:
+            args.append("/F")
+        try:
+            subprocess.run(
+                args,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            with contextlib.suppress(OSError):
+                if force:
+                    proc.kill()
+                else:
+                    proc.terminate()
+        return
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, sig)
+    if force:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def _terminate_process_trees(
+    procs: Sequence[subprocess.Popen[str]],
+    grace_seconds: float = _TERMINATE_GRACE_SECONDS,
+) -> None:
+    if not procs:
+        return
+    for proc in procs:
+        _signal_tree(proc, force=False)
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        alive = [proc for proc in procs if _proc_tree_alive(proc)]
+        if not alive:
+            return
+        for proc in alive:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(0.02, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+    for proc in procs:
+        if _proc_tree_alive(proc):
+            _signal_tree(proc, force=True)
+
+
 class SubprocessRunner:
     """Runs real commands without a shell, resolving them like the user's shell would."""
 
@@ -54,6 +161,12 @@ class SubprocessRunner:
         self._output_lock = threading.Lock()
         self._active_lock = threading.Lock()
         self._active_procs: set[subprocess.Popen[str]] = set()
+        self._cancelled = False
+
+    def write_line(self, line: str) -> None:
+        """Write a single line to stdout synchronized with prefixed subprocess output."""
+        with self._output_lock:
+            _write_stdout(f"{line}\n")
 
     def run(self, command: Sequence[str], cwd: Path) -> None:
         name = command[0]
@@ -70,20 +183,22 @@ class SubprocessRunner:
         resolved = shutil.which(name)
         if resolved is None:
             raise SetupError(f"'{name}' was not found on PATH.")
-        proc = subprocess.Popen(
-            [resolved, *command[1:]],
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        with self._active_lock:
+            if self._cancelled:
+                raise CommandError(command, -1)
+        proc = _spawn_prefixed([resolved, *command[1:]], cwd)
         with self._active_lock:
             self._active_procs.add(proc)
+            cancelled = self._cancelled
+        if cancelled:
+            _terminate_process_trees([proc])
+        tail: deque[str] = deque(maxlen=_ERROR_TAIL_LINES)
         try:
             if proc.stdout is not None:
                 for line in proc.stdout:
+                    stripped = line.rstrip("\r\n")
+                    if stripped.strip():
+                        tail.append(stripped)
                     formatted = f"[{prefix}] {line}"
                     if not formatted.endswith("\n"):
                         formatted += "\n"
@@ -96,15 +211,14 @@ class SubprocessRunner:
             with self._active_lock:
                 self._active_procs.discard(proc)
         if returncode != 0:
-            raise CommandError(command, returncode)
+            raise CommandError(command, returncode, output_tail=tail)
 
     def terminate_active(self) -> None:
-        """Terminate any active subprocesses started via ``run_prefixed``."""
+        """Terminate any active subprocess trees started via ``run_prefixed``."""
         with self._active_lock:
+            self._cancelled = True
             active = list(self._active_procs)
-        for proc in active:
-            with contextlib.suppress(OSError):
-                proc.terminate()
+        _terminate_process_trees(active)
 
     def which(self, name: str) -> str | None:
         return shutil.which(name)

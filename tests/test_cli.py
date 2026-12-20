@@ -367,3 +367,61 @@ def test_main_reports_missing_working_folder(
     assert captured.err.count("\n") == 1
     assert "incomplete" not in captured.err.lower()
     assert captured.out == ""
+
+
+def test_main_prints_command_error_tail_above_recovery_message(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    failure = ScaffoldError(
+        CommandError(
+            ["uv", "add", "fastapi==0.136.0"],
+            2,
+            output_tail=["  error: Failed to download fastapi", "Caused by: network timeout"],
+        ),
+        Path("/work/my-app"),
+        created_root=True,
+        cleanup_status="cleaned",
+    )
+
+    def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise failure
+
+    monkeypatch.setattr(reposeed.create, "create", failing_create)
+    assert main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "error: 'uv add fastapi==0.136.0' failed with exit code 2\n"
+        "    error: Failed to download fastapi\n"
+        "  Caused by: network timeout\n"
+        f"Cleaned up partial project directory: {Path('/work/my-app')}\n"
+    )
+
+
+def test_main_prints_command_error_tail_cp1252_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict", newline="\n")
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    failure = ScaffoldError(
+        CommandError(["npm", "install"], 1, output_tail=["failed \u2717 \u25a0"]),
+        Path("/work/my-app"),
+        created_root=True,
+        cleanup_status="cleaned",
+    )
+
+    def failing_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise failure
+
+    monkeypatch.setattr(reposeed.create, "create", failing_create)
+    assert main([]) == 1
+    stream.flush()
+    decoded = buffer.getvalue().decode("cp1252")
+    assert "error: 'npm install' failed with exit code 1\n" in decoded
+    assert "  failed ? ?\n" in decoded
+    assert f"Cleaned up partial project directory: {Path('/work/my-app')}\n" in decoded

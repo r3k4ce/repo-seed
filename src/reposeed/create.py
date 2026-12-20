@@ -4,6 +4,7 @@ import keyword
 import os
 import stat
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -272,6 +273,28 @@ class _TerminableRunner(Protocol):
     def terminate_active(self) -> None: ...
 
 
+@runtime_checkable
+class _OutputRunner(Protocol):
+    def write_line(self, line: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class _SplitContext:
+    prefix: str
+    cancel: threading.Event
+    output_lock: threading.Lock
+
+
+def _say_step(message: str, runner: Runner, split: _SplitContext | None) -> None:
+    if split is None:
+        _say(message)
+    elif isinstance(runner, _OutputRunner):
+        runner.write_line(message)
+    else:
+        with split.output_lock:
+            _say(message)
+
+
 def _run_command(
     runner: Runner, command: Sequence[str], cwd: Path, *, prefix: str | None = None
 ) -> None:
@@ -353,15 +376,17 @@ def _install_backend(
     runner: Runner,
     *,
     tracker: RollbackTracker | None = None,
-    prefix: str | None = None,
-    announce: bool = True,
+    split: _SplitContext | None = None,
 ) -> None:
     profile = prepared.profile
     python_dir = _python_dir(profile, prepared.root)
+    prefix = split.prefix if split is not None else None
     last_uv_add = len(profile.uv_adds) - 1
     for index, add in enumerate(profile.uv_adds):
-        if announce and add.message:
-            _say(add.message)
+        if split is not None and split.cancel.is_set():
+            return
+        if add.message:
+            _say_step(add.message, runner, split)
         _run_command(
             runner,
             _uv_add_command(add, prepared.versions, frozen=index < last_uv_add),
@@ -377,19 +402,21 @@ def _install_frontend(
     runner: Runner,
     root: Path,
     *,
-    prefix: str | None = None,
-    announce: bool = True,
+    split: _SplitContext | None = None,
 ) -> None:
     frontend = root / FRONTEND
+    prefix = split.prefix if split is not None else None
     if profile.npm_install:
-        if announce:
-            _say("Installing frontend dependencies...")
+        if split is not None and split.cancel.is_set():
+            return
+        _say_step("Installing frontend dependencies...", runner, split)
         _run_command(
             runner, ["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend, prefix=prefix
         )
     if profile.playwright:
-        if announce:
-            _say("Installing Playwright Chromium...")
+        if split is not None and split.cancel.is_set():
+            return
+        _say_step("Installing Playwright Chromium...", runner, split)
         _run_command(
             runner, ["npm", "exec", "playwright", "install", "chromium"], frontend, prefix=prefix
         )
@@ -398,6 +425,7 @@ def _install_frontend(
 def _wait_first_error(
     ordered: tuple[Future[None], Future[None]],
     runner: Runner,
+    cancel: threading.Event,
 ) -> BaseException | None:
     pending: set[Future[None]] = set(ordered)
     first_error: BaseException | None = None
@@ -409,7 +437,10 @@ def _wait_first_error(
                     exc = future.exception()
                     if exc is not None:
                         first_error = exc
+                        cancel.set()
+                        _terminate_active(runner)
     except KeyboardInterrupt:
+        cancel.set()
         _terminate_active(runner)
         wait(ordered)
         raise
@@ -418,31 +449,26 @@ def _wait_first_error(
 
 def _install_split_dependencies(prepared: _Preflight, runner: Runner) -> None:
     profile = prepared.profile
-    for add in profile.uv_adds:
-        if add.message:
-            _say(add.message)
-    if profile.npm_install:
-        _say("Installing frontend dependencies...")
-    if profile.playwright:
-        _say("Installing Playwright Chromium...")
+    cancel = threading.Event()
+    output_lock = threading.Lock()
+    backend_split = _SplitContext(prefix=BACKEND, cancel=cancel, output_lock=output_lock)
+    frontend_split = _SplitContext(prefix=FRONTEND, cancel=cancel, output_lock=output_lock)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         backend_future = executor.submit(
             _install_backend,
             prepared,
             runner,
-            prefix=BACKEND,
-            announce=False,
+            split=backend_split,
         )
         frontend_future = executor.submit(
             _install_frontend,
             profile,
             runner,
             prepared.root,
-            prefix=FRONTEND,
-            announce=False,
+            split=frontend_split,
         )
-        first_error = _wait_first_error((backend_future, frontend_future), runner)
+        first_error = _wait_first_error((backend_future, frontend_future), runner, cancel)
     if first_error is not None:
         raise first_error
 
