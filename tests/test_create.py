@@ -4,10 +4,10 @@ from pathlib import Path
 import pytest
 
 import reposeed.create
-from reposeed.cli import Options
+from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
-from reposeed.render import read_template
+from reposeed.render import TemplateError, read_template
 from reposeed.tools import SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
@@ -644,3 +644,171 @@ def test_desktop_ci_installs_libegl1(tmp_path: Path) -> None:
     install = "sudo apt-get update && sudo apt-get install -y libegl1"
     assert install in ci
     assert ci.index(install) < ci.index("uv sync")
+
+
+def test_dry_run_base(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(BASE, dry_run=True), project)
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | ."]
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    out = captured.out
+    assert (
+        "Dry run: Creating Python project: demo-app "
+        "(demo_app, Python 3.12, pyright standard, profile base)"
+    ) in out
+    assert f"Target: {project}" in out
+    assert "Names: project=demo-app, package=demo_app" in out
+    assert "  [write] src/demo_app/__init__.py" in out
+    assert "  [append] .gitignore" in out
+    assert "  [append] pyproject.toml" in out
+    assert "  [write] .github/workflows/ci.yml" in out
+    assert "  [.] uv init --package --no-workspace --name demo-app --python 3.12" in out
+    assert f"  [.] {DEV_ADD.removesuffix(' | .')}" in out
+    assert f"  [.] {RUNTIME_ADD.removesuffix(' | .')}" in out
+    assert "  [.] uv run pre-commit install" in out
+    assert "  [.] uv run pre-commit install --hook-type pre-push" in out
+    assert "No files were written and no commands were executed." in out
+
+
+def test_dry_run_base_flags(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = _project(tmp_path)
+    runner = _create(
+        replace(
+            BASE,
+            dry_run=True,
+            no_git=True,
+            no_install_hooks=True,
+            no_github_actions=True,
+        ),
+        project,
+    )
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | ."]
+
+    out = capsys.readouterr().out
+    assert ".github/workflows/ci.yml" not in out
+    assert "  [.] uv init --package --no-workspace --name demo-app --python 3.12 --vcs none" in out
+    assert "pre-commit install" not in out
+
+
+def test_dry_run_web(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(WEB, dry_run=True), project)
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | .", "node --version | ."]
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    out = captured.out
+    assert (
+        "Dry run: Creating web project: demo-app (FastAPI backend, React TypeScript frontend)"
+    ) in out
+    assert f"Target: {project}" in out
+    assert "Names: project=demo-app, package=demo_app, backend_package=demo_app_backend" in out
+    assert "  [write] backend/src/demo_app_backend/__init__.py" in out
+    assert "  [append] backend/pyproject.toml" in out
+    assert "  [append] .gitignore" in out
+    assert "  [write] frontend/package.json" in out
+    assert "  [write] .github/workflows/ci.yml" in out
+    assert "  [.] git init" in out
+    assert f"  [.] {WEB_INIT.removesuffix(' | .')}" in out
+    assert f"  [backend] {WEB_RUNTIME_ADD.removesuffix(' | backend')}" in out
+    assert f"  [backend] {DEV_ADD.removesuffix(' | .')}" in out
+    assert "  [frontend] npm install --no-audit --legacy-peer-deps" in out
+    assert "  [.] uv --project backend run pre-commit install --hook-type pre-push" in out
+
+
+def test_dry_run_web_no_git_omits_git_and_hooks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(WEB, dry_run=True, no_git=True), project)
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | .", "node --version | ."]
+
+    out = capsys.readouterr().out
+    assert "  [.] git init" not in out
+    assert "pre-commit install" not in out
+    assert "  [frontend] npm install --no-audit --legacy-peer-deps" in out
+
+
+def test_dry_run_web_no_install_hooks_and_no_github_actions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = _create(
+        replace(WEB, dry_run=True, no_install_hooks=True, no_github_actions=True),
+        project,
+    )
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | .", "node --version | ."]
+
+    out = capsys.readouterr().out
+    assert ".github/workflows/ci.yml" not in out
+    assert "  [.] git init" in out
+    assert "pre-commit install" not in out
+
+
+def test_dry_run_web_missing_git_omits_git_and_hooks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = FakeRunner(project, missing=["git"])
+    create(replace(WEB, dry_run=True), runner, project, tmp_path / "home")
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | .", "node --version | ."]
+
+    out = capsys.readouterr().out
+    assert "  [.] git init" not in out
+    assert "pre-commit install" not in out
+
+
+def test_dry_run_game_includes_playwright(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(GAME, dry_run=True), project)
+
+    assert list(project.iterdir()) == []
+    assert runner.calls == ["uv --version | .", "node --version | ."]
+
+    out = capsys.readouterr().out
+    assert "  [frontend] npm install --no-audit --legacy-peer-deps" in out
+    assert "  [frontend] npm exec playwright install chromium" in out
+
+
+def test_dry_run_preflight_and_pin_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    (project / "pyproject.toml").write_text("", encoding="utf-8")
+    monkeypatch.chdir(project)
+    assert main(["--dry-run"]) == 1
+    captured = capsys.readouterr()
+    assert "pyproject.toml already exists." in captured.err
+    assert "incomplete" not in captured.err
+
+    fresh = _project(tmp_path / "fresh")
+    versions = bundled_versions()
+    del versions["PY_RUFF"]
+    monkeypatch.setattr(reposeed.create, "bundled_versions", lambda: versions)
+    with pytest.raises(VersionsError, match=r"versions\.env is missing PY_RUFF\."):
+        _create(replace(BASE, dry_run=True), fresh)
+    assert list(fresh.iterdir()) == []
+
+
+def test_dry_run_template_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = _project(tmp_path)
+    monkeypatch.setattr(reposeed.create, "read_template", lambda _name: "__MISSING_TOKEN__")
+    with pytest.raises(TemplateError, match="__MISSING_TOKEN__"):
+        _create(replace(BASE, dry_run=True), project)
+    assert list(project.iterdir()) == []

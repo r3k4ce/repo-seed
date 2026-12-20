@@ -3,8 +3,9 @@
 import keyword
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from reposeed.naming import package_name, project_name, ruff_target
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
@@ -110,23 +111,46 @@ def _check_names(profile: Profile, project: str) -> None:
         )
 
 
+@dataclass(frozen=True)
+class _PlannedFile:
+    dest: str
+    mode: Literal["write", "append"]
+    text: str
+
+
+@dataclass(frozen=True)
+class _PlannedCommand:
+    command: tuple[str, ...]
+    cwd: str
+
+
 def _uv_add_command(add: UvAdd, versions: Mapping[str, str]) -> list[str]:
     pins = [f"{PIN_PACKAGES[key]}=={_pin(versions, key)}" for key in add.pins]
     return ["uv", "add", *(["--dev"] if add.dev else []), *pins]
 
 
-def _write_files(
-    profile: Profile, options: "Options", context: Mapping[str, str], root: Path
-) -> None:
+def _plan_files(
+    profile: Profile, options: "Options", context: Mapping[str, str]
+) -> list[_PlannedFile]:
+    planned: list[_PlannedFile] = []
     for spec in profile.files:
         if spec.when == "github_actions" and options.no_github_actions:
             continue
         text = render(read_template(spec.template), context, source=spec.template)
-        path = root / render(spec.dest, context, source=spec.dest)
-        if spec.mode == "append":
-            append_file(path, text)
+        dest = render(spec.dest, context, source=spec.dest)
+        planned.append(_PlannedFile(dest=dest, mode=spec.mode, text=text))
+    return planned
+
+
+def _write_files(
+    profile: Profile, options: "Options", context: Mapping[str, str], root: Path
+) -> None:
+    for item in _plan_files(profile, options, context):
+        path = root / item.dest
+        if item.mode == "append":
+            append_file(path, item.text)
         else:
-            write_file(path, text)
+            write_file(path, item.text)
 
 
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
@@ -146,9 +170,7 @@ def _python_dir(profile: Profile, root: Path) -> Path:
     return root if profile.layout == "single" else root / BACKEND
 
 
-def _init_python(
-    profile: Profile, options: "Options", project: str, runner: Runner, root: Path
-) -> None:
+def _init_python_command(profile: Profile, options: "Options", project: str) -> list[str]:
     # --no-workspace: a parent folder with a pyproject.toml must not adopt the new project.
     init = ["uv", "init", "--package", "--no-workspace", "--name"]
     if profile.layout == "single":
@@ -156,22 +178,99 @@ def _init_python(
         if options.no_git:
             init += ["--vcs", "none"]
     else:
-        # The repository is the root folder, so git is set up here, not by uv.
-        if not options.no_git:
-            if runner.which("git") is None:
-                _warn("git was not found on PATH. Skipping git init.")
-            else:
-                runner.run(["git", "init"], root)
         init += [f"{project}-{BACKEND}", "--python", options.python, "--vcs", "none", BACKEND]
-    runner.run(init, root)
+    return init
+
+
+def _init_python(
+    profile: Profile, options: "Options", project: str, runner: Runner, root: Path
+) -> None:
+    if profile.layout == "split" and not options.no_git:
+        # The repository is the root folder, so git is set up here, not by uv.
+        if runner.which("git") is None:
+            _warn("git was not found on PATH. Skipping git init.")
+        else:
+            runner.run(["git", "init"], root)
+    runner.run(_init_python_command(profile, options, project), root)
+
+
+def _frontend_commands(profile: Profile) -> list[_PlannedCommand]:
+    commands: list[_PlannedCommand] = []
+    if profile.npm_install:
+        commands.append(
+            _PlannedCommand(("npm", "install", "--no-audit", "--legacy-peer-deps"), FRONTEND)
+        )
+    if profile.playwright:
+        commands.append(
+            _PlannedCommand(("npm", "exec", "playwright", "install", "chromium"), FRONTEND)
+        )
+    return commands
 
 
 def _install_frontend(profile: Profile, runner: Runner, root: Path) -> None:
     frontend = root / FRONTEND
-    if profile.npm_install:
-        runner.run(["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend)
-    if profile.playwright:
-        runner.run(["npm", "exec", "playwright", "install", "chromium"], frontend)
+    for item in _frontend_commands(profile):
+        runner.run(item.command, frontend)
+
+
+def _plan_commands(
+    profile: Profile,
+    options: "Options",
+    project: str,
+    versions: Mapping[str, str],
+    runner: Runner,
+    root: Path,
+) -> list[_PlannedCommand]:
+    commands: list[_PlannedCommand] = []
+    has_git = runner.which("git") is not None
+    if profile.layout == "split" and not options.no_git and has_git:
+        commands.append(_PlannedCommand(("git", "init"), "."))
+    commands.append(_PlannedCommand(tuple(_init_python_command(profile, options, project)), "."))
+
+    python_cwd = "." if profile.layout == "single" else BACKEND
+    for add in profile.uv_adds:
+        commands.append(_PlannedCommand(tuple(_uv_add_command(add, versions)), python_cwd))
+
+    commands.extend(_frontend_commands(profile))
+
+    will_have_git = (root / ".git").is_dir() or (
+        not options.no_git and (profile.layout == "single" or has_git)
+    )
+    if not options.no_install_hooks and will_have_git:
+        _, hook_commands = _HOOKS[profile.hooks]
+        for command in hook_commands:
+            commands.append(_PlannedCommand(command, "."))
+    return commands
+
+
+def _dry_run(
+    profile: Profile,
+    options: "Options",
+    context: Mapping[str, str],
+    header: str,
+    versions: Mapping[str, str],
+    runner: Runner,
+    root: Path,
+) -> None:
+    planned_files = _plan_files(profile, options, context)
+    planned_commands = _plan_commands(
+        profile, options, context["PROJECT_NAME"], versions, runner, root
+    )
+
+    names = f"project={context['PROJECT_NAME']}, package={context['PACKAGE_NAME']}"
+    if profile.layout == "split":
+        names += f", backend_package={context['BACKEND_PACKAGE_NAME']}"
+
+    _say(f"Dry run: {header}")
+    _say(f"Target: {root}")
+    _say(f"Names: {names}")
+    _say(f"\nPlanned files ({len(planned_files)}):")
+    for item in planned_files:
+        _say(f"  [{item.mode}] {item.dest}")
+    _say(f"\nSkipped commands ({len(planned_commands)}):")
+    for cmd in planned_commands:
+        _say(f"  [{cmd.cwd}] {' '.join(cmd.command)}")
+    _say("\nDry run complete. No files were written and no commands were executed.")
 
 
 def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
@@ -185,7 +284,12 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         require_node(runner, _pin(versions, "NODE_MIN"), profile.name)
 
     context = _context(profile, options, versions)
-    _say(render(profile.header, context, source=f"{profile.name} header"))
+    header = render(profile.header, context, source=f"{profile.name} header")
+    if options.dry_run:
+        _dry_run(profile, options, context, header, versions, runner, cwd)
+        return
+
+    _say(header)
 
     _init_python(profile, options, context["PROJECT_NAME"], runner, cwd)
     python_dir = _python_dir(profile, cwd)

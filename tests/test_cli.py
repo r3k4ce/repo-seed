@@ -25,6 +25,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         no_git=False,
         no_install_hooks=False,
         no_github_actions=False,
+        dry_run=False,
     )
 
 
@@ -42,9 +43,11 @@ def test_parse_args_all_options() -> None:
             "--no-git",
             "--no-install-hooks",
             "--no-github-actions",
+            "--dry-run",
         ]
     )
-    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True)
+    assert options == Options("demo", "3.13", "strict", "desktop", True, True, True, True)
+    assert Options("demo", "3.13", "strict", "desktop", True, True, True).dry_run is False
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))
@@ -81,6 +84,7 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert info.value.code == 0
     out = capsys.readouterr().out
     assert "--no-github-actions" in out
+    assert "--dry-run" in out
     assert "--profile {base,desktop,web,game}" in out
 
 

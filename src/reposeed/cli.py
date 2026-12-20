@@ -24,6 +24,7 @@ class Options:
     no_git: bool
     no_install_hooks: bool
     no_github_actions: bool
+    dry_run: bool = False
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -59,6 +60,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip GitHub Actions workflow generation.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned files and commands without modifying disk or running tools.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
@@ -74,6 +80,7 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
         no_git=namespace.no_git,
         no_install_hooks=namespace.no_install_hooks,
         no_github_actions=namespace.no_github_actions,
+        dry_run=namespace.dry_run,
     )
 
 
