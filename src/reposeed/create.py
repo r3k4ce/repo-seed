@@ -334,25 +334,13 @@ def _missing_dirs(root: Path) -> list[Path]:
 
 
 def _cleanup_target(root: Path, created_dirs: Sequence[Path]) -> None:
-    if created_dirs:
-        if root.exists():
-            remove_tree(root)
-        for parent in created_dirs[1:]:
-            if parent.exists():
-                parent.rmdir()
+    if not created_dirs:
         return
-
-    if not root.is_dir():
-        return
-    first_error: OSError | None = None
-    for entry in list(root.iterdir()):
-        try:
-            remove_tree(entry)
-        except OSError as error:
-            if first_error is None:
-                first_error = error
-    if first_error is not None:
-        raise first_error
+    if root.exists():
+        remove_tree(root)
+    for parent in created_dirs[1:]:
+        if parent.exists():
+            parent.rmdir()
 
 
 def _done_message(

@@ -65,13 +65,7 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Frontend test
-        working-directory: frontend
-        run: npm run test
-
-      - name: Frontend typecheck
-        working-directory: frontend
-        run: npm run typecheck
+__CI_FRONTEND_TEST_STEPS__
 
       - name: Frontend lint
         working-directory: frontend
