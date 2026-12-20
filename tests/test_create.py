@@ -428,6 +428,10 @@ def test_web_files(tmp_path: Path) -> None:
     assert '<script type="module" src="/src/main.tsx"></script>' in (
         project / "frontend/index.html"
     ).read_text(encoding="utf-8")
+    app_tsx = (project / "frontend/src/App.tsx").read_text(encoding="utf-8")
+    assert 'role="status"' in app_tsx
+    assert 'aria-live="polite"' in app_tsx
+    assert 'aria-atomic="true"' in app_tsx
     readme = (project / "README.md").read_text(encoding="utf-8")
     assert "Backend source lives in backend/src/demo_app_backend/." in readme
     assert "uv --directory backend run uvicorn demo_app_backend.main:app --reload" in readme

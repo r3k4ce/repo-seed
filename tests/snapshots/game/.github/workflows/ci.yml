@@ -65,13 +65,6 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Install Playwright Chromium
-        working-directory: frontend
-        run: |
-          if node -e "process.exit(require('./package.json').scripts['test:e2e'] ? 0 : 1)"; then
-            npx playwright install --with-deps chromium
-          fi
-
       - name: Frontend lint
         working-directory: frontend
         run: npm run lint
@@ -79,6 +72,13 @@ jobs:
       - name: Frontend typecheck
         working-directory: frontend
         run: npm run typecheck
+
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: |
+          if node -e "process.exit(require('./package.json').scripts['test:e2e'] ? 0 : 1)"; then
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Frontend test
         working-directory: frontend
