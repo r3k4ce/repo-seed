@@ -7,8 +7,7 @@
     "allowImportingTsExtensions": true,
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "noEmit": true,
-    "jsx": "react-jsx",
+    "noEmit": true,__TSCONFIG_JSX_OPTION__
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,

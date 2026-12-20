@@ -2,10 +2,18 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  check:
+  backend:
     runs-on: ubuntu-latest
 
     steps:
@@ -17,6 +25,7 @@ jobs:
           enable-cache: true
 
       - name: Install Python
+        working-directory: backend
         run: uv python install
 
       - name: Install backend dependencies
@@ -25,11 +34,11 @@ jobs:
 
       - name: Ruff format check
         working-directory: backend
-        run: uv run --locked ruff format --check .
+        run: uv run --locked ruff format --check . ../scripts
 
       - name: Ruff lint
         working-directory: backend
-        run: uv run --locked ruff check .
+        run: uv run --locked ruff check . ../scripts
 
       - name: Pyright
         working-directory: backend
@@ -38,6 +47,12 @@ jobs:
       - name: Pytest
         working-directory: backend
         run: uv run --locked pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
 
       - name: Set up Node
         uses: actions/setup-node@v6
@@ -50,17 +65,17 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Frontend test
+      - name: Frontend lint
         working-directory: frontend
-        run: npm run test
+        run: npm run lint
 
       - name: Frontend typecheck
         working-directory: frontend
         run: npm run typecheck
 
-      - name: Frontend lint
+      - name: Frontend test
         working-directory: frontend
-        run: npm run lint
+        run: npm run test
 
       - name: Frontend build
         working-directory: frontend

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
 from reposeed.versions import bundled_versions
 
@@ -43,7 +44,27 @@ def _full_context() -> dict[str, str]:
         "TYPE_MODE": "strict",
     }
     context.update({f"PIN_{key}": value for key, value in bundled_versions().items()})
+    for profile in PROFILES.values():
+        context.update(profile.template_context)
     return context
+
+
+@pytest.mark.parametrize(
+    ("template", "slot_key"),
+    [
+        ("base/ci.yml", "CI_EXTRA_STEPS"),
+        ("base/gitattributes", "GITATTRIBUTES_EXTRA_LF"),
+        ("web/README.md", "README_EXTRA_SETUP"),
+        ("web/tsconfig.app.json", "TSCONFIG_JSX_OPTION"),
+        ("web/ci.yml", "CI_FRONTEND_TEST_STEPS"),
+    ],
+)
+def test_render_missing_profile_slot_raises(template: str, slot_key: str) -> None:
+    context = _full_context()
+    del context[slot_key]
+    with pytest.raises(TemplateError) as info:
+        render(read_template(template), context, source=template)
+    assert f"__{slot_key}__" in str(info.value)
 
 
 @pytest.mark.parametrize(

@@ -54,7 +54,7 @@ indent-style = "space"
 line-ending = "auto"
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "../scripts"]
 exclude = [
     ".venv",
     ".pytest_cache",

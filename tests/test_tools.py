@@ -45,7 +45,9 @@ def test_extract_version() -> None:
 def test_require_uv_missing() -> None:
     with pytest.raises(SetupError) as info:
         require_uv(StubRunner({}), "0.5.0")
-    assert str(info.value) == "uv was not found on PATH. Install uv first, then rerun this script."
+    assert str(info.value) == (
+        "uv was not found on PATH. Install uv from https://docs.astral.sh/uv/, then rerun reposeed."
+    )
 
 
 def test_require_uv_unreadable_version() -> None:
@@ -68,13 +70,31 @@ def test_require_uv_ok() -> None:
     require_uv(StubRunner({"uv": "/bin/uv"}, {"uv": "uv 0.13.3 (abc)"}), "0.5.0")
 
 
-@pytest.mark.parametrize("tools", [{}, {"node": "/bin/node"}, {"npm": "/bin/npm"}])
-def test_require_node_missing(tools: dict[str, str]) -> None:
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        (
+            {},
+            "node and npm were not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+        (
+            {"node": "/bin/node"},
+            "npm was not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+        (
+            {"npm": "/bin/npm"},
+            "node was not found on PATH. "
+            "Install Node.js from https://nodejs.org/, then rerun reposeed.",
+        ),
+    ],
+    ids=["both-missing", "npm-missing", "node-missing"],
+)
+def test_require_node_missing(tools: dict[str, str], expected: str) -> None:
     with pytest.raises(SetupError) as info:
         require_node(StubRunner(tools), "22.13.0", "web")
-    assert str(info.value) == (
-        "node and npm were not found on PATH. Install Node.js first, then rerun this script."
-    )
+    assert str(info.value) == expected
 
 
 def test_require_node_unreadable_version() -> None:
@@ -128,3 +148,117 @@ def test_subprocess_runner_output_and_which() -> None:
     assert runner.output([sys.executable, "-c", "print('hi')"]).strip() == "hi"
     assert runner.output(["definitely-not-a-real-tool-xyz"]) == ""
     assert runner.which("definitely-not-a-real-tool-xyz") is None
+
+
+def test_subprocess_runner_run_prefixed_missing_tool(tmp_path: Path) -> None:
+    with pytest.raises(SetupError) as info:
+        SubprocessRunner().run_prefixed(["definitely-not-a-real-tool-xyz"], tmp_path, "backend")
+    assert str(info.value) == "'definitely-not-a-real-tool-xyz' was not found on PATH."
+
+
+def test_subprocess_runner_run_prefixed_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    runner = SubprocessRunner()
+    with pytest.raises(CommandError) as info:
+        runner.run_prefixed(
+            [sys.executable, "-c", "import sys; print('boom', file=sys.stderr); sys.exit(9)"],
+            tmp_path,
+            "frontend",
+        )
+    assert info.value.code == 9
+    assert capsys.readouterr().out == "[frontend] boom\n"
+
+
+def test_subprocess_runner_run_prefixed_concurrent_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    runner = SubprocessRunner()
+    script = (
+        "import sys, time\n"
+        "label = sys.argv[1]\n"
+        "for i in range(10):\n"
+        "    stream = sys.stderr if i % 2 else sys.stdout\n"
+        "    print(f'{label}-line-{i}', file=stream, flush=True)\n"
+        "    time.sleep(0.005)\n"
+        "sys.stdout.write(f'{label}-tail')\n"
+        "sys.stdout.flush()\n"
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(
+            runner.run_prefixed, [sys.executable, "-c", script, "b"], tmp_path, "backend"
+        )
+        f2 = executor.submit(
+            runner.run_prefixed, [sys.executable, "-c", script, "f"], tmp_path, "frontend"
+        )
+        f1.result()
+        f2.result()
+
+    lines = capsys.readouterr().out.splitlines()
+    backend_lines = [line for line in lines if line.startswith("[backend] ")]
+    frontend_lines = [line for line in lines if line.startswith("[frontend] ")]
+    assert len(lines) == len(backend_lines) + len(frontend_lines)
+    assert backend_lines == [f"[backend] b-line-{i}" for i in range(10)] + ["[backend] b-tail"]
+    assert frontend_lines == [f"[frontend] f-line-{i}" for i in range(10)] + ["[frontend] f-tail"]
+
+
+def test_subprocess_runner_terminate_active(tmp_path: Path) -> None:
+    import sys
+    import threading
+    import time
+
+    runner = SubprocessRunner()
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            runner.run_prefixed(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+                tmp_path,
+                "backend",
+            )
+        except CommandError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with runner._active_lock:  # pyright: ignore[reportPrivateUsage]
+            if runner._active_procs:  # pyright: ignore[reportPrivateUsage]
+                break
+        time.sleep(0.01)
+    runner.terminate_active()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], CommandError)
+
+
+def test_subprocess_runner_run_prefixed_cp1252_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import sys
+
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict", newline="\n")
+    monkeypatch.setattr(sys, "stdout", stream)
+
+    SubprocessRunner().run_prefixed(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write('|\\u25a0| \\u2713\\n'.encode('utf-8'))",
+        ],
+        tmp_path,
+        "frontend",
+    )
+
+    stream.flush()
+    assert buffer.getvalue().decode("cp1252") == "[frontend] |?| ?\n"
