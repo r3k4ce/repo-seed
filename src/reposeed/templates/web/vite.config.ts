@@ -13,7 +13,7 @@ export default defineConfig({
     },
   },
   test: {
-    environment: "jsdom",
+    environment: "jsdom",__VITEST_INCLUDE_UNIT__
     setupFiles: "./src/test/setup.ts",
     coverage: {
       provider: "v8",

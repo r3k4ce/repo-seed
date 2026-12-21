@@ -153,6 +153,10 @@ def _valid_payload() -> dict[str, object]:
             lambda d: {**d, "options": {**d["options"], "no_git": "yes"}},  # type: ignore[dict-item]
             "'no_git' must be a boolean",
         ),
+        (
+            lambda d: {**d, "options": {**d["options"], "playwright": "yes"}},  # type: ignore[dict-item]
+            "'playwright' must be a boolean",
+        ),
         (lambda d: {**d, "versions": {"PY_RUFF": 123}}, "versions\\['PY_RUFF'\\]"),
     ],
 )
@@ -164,3 +168,33 @@ def test_load_metadata_rejects_invalid_schema(
     (tmp_path / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(MetadataError, match=pattern):
         load_metadata(tmp_path)
+
+
+def test_metadata_playwright_explicit_and_legacy(tmp_path: Path) -> None:
+    versions = bundled_versions()
+
+    web_pw = _scaffold(tmp_path / "web-pw", replace(BASE, profile="web", playwright=True))
+    web_pw_raw = json.loads((web_pw / METADATA_FILE).read_text(encoding="utf-8"))
+    assert web_pw_raw["options"]["playwright"] is True
+    web_pw_meta = load_metadata(web_pw)
+    assert web_pw_meta.options.playwright is True
+    assert web_pw_meta.versions["NPM_PLAYWRIGHT_TEST"] == versions["NPM_PLAYWRIGHT_TEST"]
+
+    web_default = _scaffold(tmp_path / "web-def", replace(BASE, profile="web"))
+    web_default_meta = load_metadata(web_default)
+    assert web_default_meta.options.playwright is None
+    assert "NPM_PLAYWRIGHT_TEST" not in web_default_meta.versions
+
+    game_no_pw = _scaffold(tmp_path / "game-no-pw", replace(BASE, profile="game", playwright=False))
+    game_no_pw_raw = json.loads((game_no_pw / METADATA_FILE).read_text(encoding="utf-8"))
+    assert game_no_pw_raw["options"]["playwright"] is False
+    game_no_pw_meta = load_metadata(game_no_pw)
+    assert game_no_pw_meta.options.playwright is False
+    assert "NPM_PLAYWRIGHT_TEST" not in game_no_pw_meta.versions
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    payload = _valid_payload()
+    payload["profile"] = "game"
+    (legacy_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    assert load_metadata(legacy_dir).options.playwright is None

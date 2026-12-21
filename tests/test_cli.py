@@ -110,6 +110,7 @@ def test_parse_args_profiles(profile: str) -> None:
         ["-Profile", "web"],
         ["--bogus"],
         ["--prof", "web"],
+        ["--playwright", "--no-playwright"],
         ["a", "b"],
     ],
 )
@@ -133,6 +134,8 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "target" in out
     assert "--no-github-actions" in out
+    assert "--playwright" in out
+    assert "--no-playwright" in out
     assert "--keep-on-error" in out
     assert "--force" in out
     assert "--dry-run" in out
@@ -545,7 +548,7 @@ def test_main_tty_custom_selections(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["my-web", "WEB", "3.13", "STRICT", "n", "no", "N", "yes"])
+    answers = iter(["my-web", "WEB", "3.13", "STRICT", "n", "no", "N", "y", "yes"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     seen: list[Options] = []
@@ -565,8 +568,58 @@ def test_main_tty_custom_selections(
             keep_on_error=False,
             force=False,
             name_from_cwd=True,
+            playwright=True,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("profile", "answer", "expected", "expected_hint"),
+    [
+        ("web", "", False, "[y/N]"),
+        ("web", "y", True, "[y/N]"),
+        ("game", "", True, "[Y/n]"),
+        ("game", "n", False, "[Y/n]"),
+    ],
+)
+def test_main_tty_playwright_prompt_defaults_and_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    answer: str,
+    expected: bool,
+    expected_hint: str,
+) -> None:
+    folder = tmp_path / "starter"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    prompts: list[str] = []
+    answers = iter(["", profile, "", "", "", "", "", answer, ""])
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert len(seen) == 1
+    assert seen[0].playwright is expected
+    assert any(f"Add Playwright E2E tests? {expected_hint}" in p for p in prompts)
+    out = capsys.readouterr().out
+    assert f"Playwright E2E: {'yes' if expected else 'no'}" in out
+
+
+def test_parse_args_playwright_flags() -> None:
+    assert parse_args(["--profile", "web"]).playwright is None
+    assert parse_args(["--profile", "web", "--playwright"]).playwright is True
+    assert parse_args(["--profile", "game", "--no-playwright"]).playwright is False
 
 
 def test_main_tty_reprompts_on_invalid_inputs(
@@ -655,6 +708,8 @@ def test_main_tty_abort_on_decline_confirmation(
         ["--profile", "web"],
         ["--profile", "base"],
         ["--no-git"],
+        ["--playwright"],
+        ["--no-playwright"],
         ["--name", "demo"],
     ],
 )

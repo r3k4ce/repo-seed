@@ -1,5 +1,6 @@
 """What each scaffold profile generates, as data."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -24,7 +25,7 @@ class FileSpec:
     template: str
     dest: str
     mode: Literal["write", "append"] = "write"
-    when: Literal["always", "github_actions"] = "always"
+    when: Literal["always", "github_actions", "playwright", "no_playwright"] = "always"
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ SPLIT_SHARED_FILES = (
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("scripts/web/dev.py", "scripts/dev.py"),
     FileSpec("web/README.md", "README.md"),
+    FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts", when="playwright"),
     ENV_EXAMPLE,
     FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
 )
@@ -197,9 +199,12 @@ WEB = Profile(
         FileSpec("web/App.tsx", "frontend/src/App.tsx"),
         FileSpec("web/App.test.tsx", "frontend/src/App.test.tsx"),
         FileSpec("web/test_setup.ts", "frontend/src/test/setup.ts"),
+        FileSpec("web/web-smoke.spec.ts", "frontend/tests/web-smoke.spec.ts", when="playwright"),
         FileSpec("web/style.css", "frontend/src/style.css"),
-        FileSpec("scripts/web/check.py", "scripts/check.py"),
-        FileSpec("scripts/web/fix.py", "scripts/fix.py"),
+        FileSpec("scripts/web/check.py", "scripts/check.py", when="no_playwright"),
+        FileSpec("scripts/web/fix.py", "scripts/fix.py", when="no_playwright"),
+        FileSpec("scripts/game/check.py", "scripts/check.py", when="playwright"),
+        FileSpec("scripts/game/fix.py", "scripts/fix.py", when="playwright"),
     ),
     npm_install=True,
     playwright=False,
@@ -211,16 +216,7 @@ WEB = Profile(
         "npm --prefix frontend run dev",
     ),
     fresh_paths=SPLIT_FRESH_PATHS,
-    template_context=(
-        ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
-        ("README_EXTRA_SETUP", ""),
-        (
-            "CI_FRONTEND_TEST_STEPS",
-            "      - name: Frontend test\n"
-            "        working-directory: frontend\n"
-            "        run: npm run test",
-        ),
-    ),
+    template_context=(("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),),
 )
 
 GAME = Profile(
@@ -243,8 +239,7 @@ GAME = Profile(
         FileSpec("game/eslint.config.js", "frontend/eslint.config.js"),
         FileSpec("game/frontend_main.ts", "frontend/src/main.ts"),
         FileSpec("game/scene.ts", "frontend/src/game/GameScene.ts"),
-        FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts"),
-        FileSpec("game/game-smoke.spec.ts", "frontend/tests/game-smoke.spec.ts"),
+        FileSpec("game/game-smoke.spec.ts", "frontend/tests/game-smoke.spec.ts", when="playwright"),
         FileSpec("game/style.css", "frontend/src/style.css"),
         FileSpec("scripts/game/check.py", "scripts/check.py"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py"),
@@ -255,28 +250,116 @@ GAME = Profile(
     needs_node=True,
     next_steps=WEB.next_steps,
     fresh_paths=SPLIT_FRESH_PATHS,
-    template_context=(
-        ("TSCONFIG_JSX_OPTION", ""),
-        ("README_EXTRA_SETUP", "\n    npm --prefix frontend exec playwright install chromium"),
-        (
-            "CI_FRONTEND_TEST_STEPS",
-            "      - name: Install Playwright Chromium\n"
-            "        working-directory: frontend\n"
-            "        run: |\n"
-            "          if node -e \"process.exit(require('./package.json')"
-            ".scripts['test:e2e'] ? 0 : 1)\"; then\n"
-            "            npx playwright install --with-deps chromium\n"
-            "          fi\n"
-            "\n"
-            "      - name: Frontend test\n"
-            "        working-directory: frontend\n"
-            "        run: npm run test --if-present\n"
-            "\n"
-            "      - name: Frontend browser test\n"
-            "        working-directory: frontend\n"
-            "        run: npm run test:e2e --if-present",
-        ),
-    ),
+    template_context=(("TSCONFIG_JSX_OPTION", ""),),
 )
 
 PROFILES: dict[str, Profile] = {profile.name: profile for profile in (BASE, DESKTOP, WEB, GAME)}
+
+_CI_INSTALL_PLAYWRIGHT = (
+    "      - name: Install Playwright Chromium\n"
+    "        working-directory: frontend\n"
+    "        run: |\n"
+    "          if node -e \"process.exit(require('./package.json')"
+    ".scripts['test:e2e'] ? 0 : 1)\"; then\n"
+    "            npx playwright install --with-deps chromium\n"
+    "          fi\n"
+    "\n"
+)
+
+
+def uses_playwright(profile: Profile, playwright: bool | None) -> bool:
+    """Return whether Playwright E2E support is enabled for ``profile``."""
+    return profile.playwright if playwright is None else playwright
+
+
+def include_file(spec: FileSpec, *, no_github_actions: bool, playwright: bool) -> bool:
+    """Return whether ``spec`` should be generated for the resolved options."""
+    if spec.when == "github_actions":
+        return not no_github_actions
+    if spec.when == "playwright":
+        return playwright
+    if spec.when == "no_playwright":
+        return not playwright
+    return True
+
+
+def _ci_frontend_test_steps(profile: Profile, *, playwright: bool) -> str:
+    if profile.name == "web":
+        unit = (
+            "      - name: Frontend test\n"
+            "        working-directory: frontend\n"
+            "        run: npm run test"
+        )
+        if not playwright:
+            return unit
+        return (
+            f"{_CI_INSTALL_PLAYWRIGHT}"
+            f"{unit}\n"
+            "\n"
+            "      - name: Frontend browser test\n"
+            "        working-directory: frontend\n"
+            "        run: npm run test:e2e"
+        )
+    unit = (
+        "      - name: Frontend test\n"
+        "        working-directory: frontend\n"
+        "        run: npm run test --if-present"
+    )
+    if not playwright:
+        return unit
+    return (
+        f"{_CI_INSTALL_PLAYWRIGHT}"
+        f"{unit}\n"
+        "\n"
+        "      - name: Frontend browser test\n"
+        "        working-directory: frontend\n"
+        "        run: npm run test:e2e --if-present"
+    )
+
+
+def _eslint_playwright_overrides(profile: Profile) -> str:
+    rules = ""
+    if profile.name == "web":
+        rules = (
+            "\n    rules: {\n"
+            '      "react-hooks/rules-of-hooks": "off",\n'
+            '      "react-refresh/only-export-components": "off",\n'
+            "    },"
+        )
+    return (
+        '  { ignores: ["playwright-report", "test-results"] },\n'
+        "  {\n"
+        '    files: ["playwright.config.ts", "tests/**/*.ts"],\n'
+        "    languageOptions: {\n"
+        "      globals: { ...globals.browser, ...globals.node },\n"
+        f"    }},{rules}\n"
+        "  },\n"
+    )
+
+
+def playwright_context(
+    profile: Profile, *, enabled: bool, versions: Mapping[str, str]
+) -> dict[str, str]:
+    """Return template placeholder values controlled by the Playwright toggle."""
+    if not profile.needs_node:
+        return {}
+    if not enabled:
+        return {
+            "README_EXTRA_SETUP": "",
+            "CI_FRONTEND_TEST_STEPS": _ci_frontend_test_steps(profile, playwright=False),
+            "PACKAGE_PLAYWRIGHT_SCRIPT": "",
+            "PACKAGE_PLAYWRIGHT_DEP": "",
+            "VITEST_INCLUDE_UNIT": "",
+            "ESLINT_PLAYWRIGHT_OVERRIDES": "",
+            "GITIGNORE_PLAYWRIGHT": "",
+        }
+    pin = versions["NPM_PLAYWRIGHT_TEST"]
+    return {
+        "README_EXTRA_SETUP": "\n    npm --prefix frontend exec playwright install chromium",
+        "CI_FRONTEND_TEST_STEPS": _ci_frontend_test_steps(profile, playwright=True),
+        "PACKAGE_PLAYWRIGHT_SCRIPT": '\n    "test:e2e": "playwright test",',
+        "PACKAGE_PLAYWRIGHT_DEP": f'\n    "@playwright/test": "{pin}",',
+        "VITEST_INCLUDE_UNIT": '\n    include: ["src/**/*.{test,spec}.{ts,tsx}"],',
+        "ESLINT_PLAYWRIGHT_OVERRIDES": _eslint_playwright_overrides(profile),
+        "GITIGNORE_PLAYWRIGHT": "\nplaywright-report/\ntest-results/",
+    }

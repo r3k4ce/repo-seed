@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from reposeed.create import SCRIPT_RUNNER_TEMPLATE
-from reposeed.profiles import PROFILES
+from reposeed.profiles import PROFILES, playwright_context
 from reposeed.render import (
     TemplateError,
     append_file,
@@ -52,9 +52,11 @@ def _full_context() -> dict[str, str]:
         "TYPE_MODE": "strict",
         "SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n"),
     }
-    context.update({f"PIN_{key}": value for key, value in bundled_versions().items()})
+    versions = bundled_versions()
+    context.update({f"PIN_{key}": value for key, value in versions.items()})
     for profile in PROFILES.values():
         context.update(profile.template_context)
+    context.update(playwright_context(PROFILES["web"], enabled=True, versions=versions))
     return context
 
 

@@ -27,4 +27,11 @@ export default defineConfig([
       ],
     },
   },
+  { ignores: ["playwright-report", "test-results"] },
+  {
+    files: ["playwright.config.ts", "tests/**/*.ts"],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
+    },
+  },
 ]);

@@ -27,4 +27,4 @@ export default defineConfig([
       ],
     },
   },
-]);
+__ESLINT_PLAYWRIGHT_OVERRIDES__]);
