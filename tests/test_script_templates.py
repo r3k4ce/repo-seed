@@ -50,10 +50,18 @@ if sleep_on in ({tool!r}, "both"):
     time.sleep(10)
 wait_for = os.environ.get("FAKE_WAIT_FOR", "")
 if wait_for and pid_dir:
-    target = Path(pid_dir) / f"{{wait_for}}.pid"
-    deadline = time.monotonic() + 3.0
-    while not target.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
+    other = "npm" if {tool!r} == "uv" else "uv"
+    if wait_for in (other, "other"):
+        target = Path(pid_dir) / f"{{other}}.pid"
+        deadline = time.monotonic() + 3.0
+        while not target.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not target.exists() and os.environ.get("FAKE_FAIL_ON_TIMEOUT") == "1":
+            sys.exit(42)
+if os.environ.get("FAKE_EMIT_LINES") == "1":
+    for idx in range(3):
+        print(f"{tool}|{{line}}|line-{{idx}}", flush=True)
+        time.sleep(0.01)
 fail_on = {{item for item in os.environ.get("FAKE_FAIL_ON", "").splitlines() if item}}
 sys.exit(3 if line in fail_on else 0)
 """
@@ -96,6 +104,7 @@ def _run(
     task: str,
     fail_on: str = "",
     args: Sequence[str] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a template from backend/ with only the fakes on PATH and a caller VIRTUAL_ENV."""
     env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv", "FAKE_FAIL_ON": fail_on}
@@ -103,6 +112,8 @@ def _run(
     for name in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
         if name in os.environ:
             env[name] = os.environ[name]
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, str(project / "scripts" / f"{task}.py"), *args],
         cwd=project / "backend",
@@ -111,6 +122,19 @@ def _run(
         text=True,
         check=False,
     )
+
+
+def _assert_scope_order(calls: list[str], profile: str, task: str, project_name: str) -> None:
+    expected_py = _expected_python_steps(profile, task, project_name)
+    expected_fe = _expected_frontend_steps(profile, task)
+    if profile == "base":
+        assert calls == expected_py
+        return
+    py_calls = [call for call in calls if call.startswith("uv ")]
+    fe_calls = [call for call in calls if call.startswith("npm ")]
+    assert py_calls == expected_py
+    assert fe_calls == expected_fe
+    assert len(calls) == len(expected_py) + len(expected_fe)
 
 
 def _calls(log: Path) -> list[str]:
@@ -225,7 +249,7 @@ def test_steps(tmp_path: Path, profile: str, task: str) -> None:
     completed = _run(bin_dir, project, task)
 
     assert completed.returncode == 0, completed.stderr
-    assert _calls(log) == _expected_steps(profile, task, project.name)
+    _assert_scope_order(_calls(log), profile, task, project.name)
 
 
 def test_stops_at_first_failure(tmp_path: Path) -> None:
@@ -246,10 +270,12 @@ def test_missing_tool(tmp_path: Path) -> None:
 
     completed = _run(bin_dir, project, "check")
 
-    assert completed.returncode != 0
+    assert completed.returncode == 127
     assert "error: 'npm' was not found on PATH" in completed.stderr
     assert "Traceback" not in completed.stderr
-    assert _calls(log) == _expected_steps("web", "check", project.name)[:4]
+    expected_py = _expected_python_steps("web", "check", project.name)
+    recorded = _calls(log)
+    assert recorded == expected_py[: len(recorded)]
 
 
 def test_prints_commands(tmp_path: Path) -> None:
@@ -290,9 +316,11 @@ def test_help_flag(tmp_path: Path, profile: str, task: str) -> None:
     if profile == "base":
         assert "--backend" not in completed.stdout
         assert "--frontend" not in completed.stdout
+        assert "--sequential" not in completed.stdout
     else:
         assert "--backend" in completed.stdout
         assert "--frontend" in completed.stdout
+        assert "--sequential" in completed.stdout
     assert _calls(log) == []
 
 
@@ -308,11 +336,12 @@ def test_unknown_flag(tmp_path: Path, profile: str, task: str) -> None:
     assert _calls(log) == []
 
 
-def test_base_rejects_split_scope_flags(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flag", ["--backend", "--sequential"])
+def test_base_rejects_split_scope_flags(tmp_path: Path, flag: str) -> None:
     bin_dir, log = _fake_tools(tmp_path)
     project = _project(tmp_path, "base", "check")
 
-    completed = _run(bin_dir, project, "check", args=("--backend",))
+    completed = _run(bin_dir, project, "check", args=(flag,))
 
     assert completed.returncode != 0
     assert "usage:" in completed.stderr.lower()
@@ -336,7 +365,7 @@ def test_scope_flags(tmp_path: Path, profile: str, task: str) -> None:
     log.write_text("", encoding="utf-8")
     both = _run(bin_dir, project, task, args=("--backend", "--frontend"))
     assert both.returncode == 0, both.stderr
-    assert _calls(log) == _expected_steps(profile, task, project.name)
+    _assert_scope_order(_calls(log), profile, task, project.name)
 
 
 def test_keep_going_runs_all_steps_and_prints_summary(tmp_path: Path) -> None:
@@ -352,10 +381,11 @@ def test_keep_going_runs_all_steps_and_prints_summary(tmp_path: Path) -> None:
     )
 
     assert completed.returncode == 3
-    assert _calls(log) == _expected_steps("web", "check", project.name)
+    _assert_scope_order(_calls(log), "web", "check", project.name)
     assert "Failed steps (2):" in completed.stderr
-    assert "[backend] > uv run ruff check . ../scripts (exit 3)" in completed.stderr
-    assert "[frontend] > npm run lint (exit 3)" in completed.stderr
+    backend_idx = completed.stderr.index("[backend] > uv run ruff check . ../scripts (exit 3)")
+    frontend_idx = completed.stderr.index("[frontend] > npm run lint (exit 3)")
+    assert backend_idx < frontend_idx
 
 
 def test_keep_going_missing_tool_continues(tmp_path: Path) -> None:
@@ -368,6 +398,127 @@ def test_keep_going_missing_tool_continues(tmp_path: Path) -> None:
     assert "error: 'uv' was not found on PATH" in completed.stderr
     assert "Failed steps (4):" in completed.stderr
     assert _calls(log) == _expected_frontend_steps("web", "check")
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_split_scopes_run_concurrently(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    completed = _run(
+        bin_dir,
+        project,
+        task,
+        extra_env={
+            "FAKE_PID_DIR": str(pid_dir),
+            "FAKE_WAIT_FOR": "other",
+            "FAKE_FAIL_ON_TIMEOUT": "1",
+        },
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert (pid_dir / "uv.pid").exists()
+    assert (pid_dir / "npm.pid").exists()
+    _assert_scope_order(_calls(log), profile, task, project.name)
+
+
+@pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
+def test_sequential_flag_runs_in_declared_order(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--sequential",))
+
+    assert completed.returncode == 0, completed.stderr
+    assert _calls(log) == _expected_steps(profile, task, project.name)
+
+
+def test_parallel_output_blocks_do_not_interleave(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(bin_dir, project, "check", extra_env={"FAKE_EMIT_LINES": "1"})
+
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.splitlines()
+    # 8 steps * (1 header line + 3 output lines) = 32 contiguous lines.
+    assert len(lines) == 32
+    for offset in range(0, len(lines), 4):
+        header = lines[offset]
+        assert header.startswith(("[backend] > ", "[frontend] > "))
+        tool = "uv" if header.startswith("[backend] > ") else "npm"
+        cmd = header.split(" > ", 1)[1]
+        assert lines[offset + 1 : offset + 4] == [
+            f"{tool}|{cmd}|line-0",
+            f"{tool}|{cmd}|line-1",
+            f"{tool}|{cmd}|line-2",
+        ]
+
+
+def test_parallel_fail_fast_stops_sibling_process(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    completed = _run(
+        bin_dir,
+        project,
+        "check",
+        fail_on="uv run ruff format --check . ../scripts",
+        extra_env={
+            "FAKE_PID_DIR": str(pid_dir),
+            "FAKE_SLEEP_ON": "npm",
+            "FAKE_WAIT_FOR": "npm",
+        },
+    )
+
+    assert completed.returncode == 3
+    assert "Failed steps (1):" in completed.stderr
+    assert "[backend] > uv run ruff format --check . ../scripts (exit 3)" in completed.stderr
+    assert "[frontend]" not in completed.stderr
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(npm_pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery differs on Windows")
+def test_parallel_sigint_terminates_both_scopes(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [sys.executable, str(project / "scripts" / "check.py")],
+        cwd=project,
+        env=_dev_env(bin_dir, {"FAKE_PID_DIR": str(pid_dir), "FAKE_SLEEP_ON": "both"}),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (pid_dir / "uv.pid").exists() and (pid_dir / "npm.pid").exists():
+                break
+            time.sleep(0.05)
+        assert (pid_dir / "uv.pid").exists()
+        assert (pid_dir / "npm.pid").exists()
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 130
+    assert "Traceback" not in stderr
+    uv_pid = int((pid_dir / "uv.pid").read_text(encoding="utf-8"))
+    npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
+    assert _wait_for_pid_gone(uv_pid)
+    assert _wait_for_pid_gone(npm_pid)
 
 
 def _dev_project(case_dir: Path, template_profile: str) -> Path:
