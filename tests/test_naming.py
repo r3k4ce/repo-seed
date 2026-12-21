@@ -1,6 +1,26 @@
 import pytest
 
-from reposeed.naming import package_name, project_name, ruff_target
+from reposeed.naming import (
+    normalize_project_name,
+    package_name,
+    parse_ruff_target,
+    project_name,
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("My App!", "my-app"),
+        ("--x__y--", "x-y"),
+        ("!!!", None),
+        ("", None),
+        ("   ", None),
+        ("Already-Fine", "already-fine"),
+    ],
+)
+def test_normalize_project_name(raw: str, expected: str | None) -> None:
+    assert normalize_project_name(raw) == expected
 
 
 @pytest.mark.parametrize(
@@ -24,7 +44,7 @@ def test_package_name() -> None:
 
 @pytest.mark.parametrize(
     ("python", "expected"),
-    [("3.13", "py313"), ("3.12.4", "py312"), ("latest", "py312"), ("", "py312")],
+    [("3.13", "py313"), ("3.12.4", "py312"), ("latest", None), ("", None)],
 )
-def test_ruff_target(python: str, expected: str) -> None:
-    assert ruff_target(python) == expected
+def test_parse_ruff_target(python: str, expected: str | None) -> None:
+    assert parse_ruff_target(python) == expected

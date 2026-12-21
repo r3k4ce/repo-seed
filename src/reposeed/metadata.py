@@ -121,8 +121,7 @@ def _require_mapping(value: object, label: str) -> dict[str, object]:
     return result
 
 
-def load_metadata(root: Path) -> Metadata:
-    """Read and validate ``.reposeed.json`` inside ``root``."""
+def _read_metadata_dict(root: Path) -> dict[str, object]:
     if not root.exists():
         raise MetadataError(f"Directory does not exist: {root}")
     if not root.is_dir():
@@ -145,7 +144,22 @@ def load_metadata(root: Path) -> Metadata:
     except json.JSONDecodeError as error:
         raise MetadataError(f"Invalid JSON in {METADATA_FILE}: {error.msg}") from error
 
-    data = _require_mapping(parsed, "root")
+    return _require_mapping(parsed, "root")
+
+
+def _parse_versions(raw: object) -> dict[str, str]:
+    raw_versions = _require_mapping(raw, "'versions'")
+    versions: dict[str, str] = {}
+    for key, value in raw_versions.items():
+        if not isinstance(value, str) or not value:
+            raise MetadataError(f"{METADATA_FILE}: versions['{key}'] must be a non-empty string.")
+        versions[key] = value
+    return versions
+
+
+def load_metadata(root: Path) -> Metadata:
+    """Read and validate ``.reposeed.json`` inside ``root``."""
+    data = _read_metadata_dict(root)
 
     schema_version = data.get("schema_version")
     if isinstance(schema_version, bool) or not isinstance(schema_version, int):
@@ -183,17 +197,10 @@ def load_metadata(root: Path) -> Metadata:
         no_github_actions=_require_bool(raw_options, "no_github_actions"),
     )
 
-    raw_versions = _require_mapping(data.get("versions"), "'versions'")
-    versions: dict[str, str] = {}
-    for key, value in raw_versions.items():
-        if not isinstance(value, str) or not value:
-            raise MetadataError(f"{METADATA_FILE}: versions['{key}'] must be a non-empty string.")
-        versions[key] = value
-
     return Metadata(
         schema_version=schema_version,
         reposeed_version=reposeed_version,
         profile=profile_name,
         options=options,
-        versions=versions,
+        versions=_parse_versions(data.get("versions")),
     )

@@ -5,7 +5,7 @@
     "no_github_actions": false,
     "no_install_hooks": false,
     "python": "3.12",
-    "type_mode": "standard"
+    "type_mode": "strict"
   },
   "profile": "web",
   "reposeed_version": "0.2.0",

@@ -2,7 +2,7 @@
 
 import difflib
 import fnmatch
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -79,6 +79,62 @@ def _contains_block(actual: str, expected_block: str) -> bool:
     return f"\n{needle}\n" in f"\n{haystack}\n"
 
 
+def _check_file_drift(target: Path, rel_path: str, mode: str, rendered: str) -> FileDrift | None:
+    if mode == "append":
+        expected = normalize_lf(rendered).lstrip("\n").rstrip("\n") + "\n"
+        if not target.is_file():
+            return FileDrift(
+                path=rel_path,
+                mode="append",
+                status="missing",
+                actual="",
+                expected=expected,
+            )
+        actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
+        if not _contains_block(actual, expected):
+            return FileDrift(
+                path=rel_path,
+                mode="append",
+                status="modified",
+                actual=actual,
+                expected=expected,
+            )
+        return None
+
+    expected = normalize_lf(rendered).rstrip("\n") + "\n"
+    if not target.is_file():
+        return FileDrift(
+            path=rel_path,
+            mode="write",
+            status="missing",
+            actual="",
+            expected=expected,
+        )
+    actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
+    if actual != expected:
+        return FileDrift(
+            path=rel_path,
+            mode="write",
+            status="modified",
+            actual=actual,
+            expected=expected,
+        )
+    return None
+
+
+def _compute_pin_deltas(
+    metadata: Metadata,
+    expected_pins: Mapping[str, str],
+) -> list[PinDelta]:
+    pin_deltas: list[PinDelta] = []
+    for key in sorted(set(metadata.versions) | set(expected_pins)):
+        recorded = metadata.versions.get(key)
+        current = expected_pins.get(key)
+        if recorded != current:
+            pin_deltas.append(PinDelta(key=key, recorded=recorded, current=current))
+    return pin_deltas
+
+
 def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
     """Inspect ``root`` for pin and template drift without modifying any files."""
     metadata = load_metadata(root)
@@ -86,14 +142,11 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
     options = metadata.options
     current_versions = bundled_versions()
 
-    pin_deltas: list[PinDelta] = []
-    if not only:
-        expected_pins = profile_versions(profile, options, current_versions)
-        for key in sorted(set(metadata.versions) | set(expected_pins)):
-            recorded = metadata.versions.get(key)
-            current = expected_pins.get(key)
-            if recorded != current:
-                pin_deltas.append(PinDelta(key=key, recorded=recorded, current=current))
+    pin_deltas = (
+        []
+        if only
+        else _compute_pin_deltas(metadata, profile_versions(profile, options, current_versions))
+    )
 
     context = build_context(profile, options, current_versions)
     file_drifts: list[FileDrift] = []
@@ -104,58 +157,10 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
         rel_path = render(spec.dest, context, source=spec.dest)
         if not _matches_only(rel_path, only):
             continue
-
         rendered = render(read_template(spec.template), context, source=spec.template)
-        target = root / rel_path
-
-        if spec.mode == "append":
-            expected_block = normalize_lf(rendered).lstrip("\n").rstrip("\n") + "\n"
-            if not target.is_file():
-                file_drifts.append(
-                    FileDrift(
-                        path=rel_path,
-                        mode="append",
-                        status="missing",
-                        actual="",
-                        expected=expected_block,
-                    )
-                )
-                continue
-            actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
-            if not _contains_block(actual, expected_block):
-                file_drifts.append(
-                    FileDrift(
-                        path=rel_path,
-                        mode="append",
-                        status="modified",
-                        actual=actual,
-                        expected=expected_block,
-                    )
-                )
-        else:
-            expected = normalize_lf(rendered).rstrip("\n") + "\n"
-            if not target.is_file():
-                file_drifts.append(
-                    FileDrift(
-                        path=rel_path,
-                        mode="write",
-                        status="missing",
-                        actual="",
-                        expected=expected,
-                    )
-                )
-                continue
-            actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
-            if actual != expected:
-                file_drifts.append(
-                    FileDrift(
-                        path=rel_path,
-                        mode="write",
-                        status="modified",
-                        actual=actual,
-                        expected=expected,
-                    )
-                )
+        drift = _check_file_drift(root / rel_path, rel_path, spec.mode, rendered)
+        if drift is not None:
+            file_drifts.append(drift)
 
     return CheckReport(
         metadata=metadata,

@@ -14,5 +14,6 @@ in pyproject.toml, run uv lock, then run the checks.
 Source code lives in src/__PACKAGE_NAME__/. UI code lives in src/__PACKAGE_NAME__/ui/. Tests live in tests/.
 
     uv run python -m __PACKAGE_NAME__
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py

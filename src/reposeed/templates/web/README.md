@@ -3,7 +3,7 @@
 ## Setup
 
     uv --directory backend sync --dev
-    npm --prefix frontend install
+    npm --prefix frontend install__README_EXTRA_SETUP__
 
 Copy .env.example to .env only when real secrets are needed. Never commit .env.
 
@@ -15,6 +15,7 @@ npm install), and run the checks.
 
 Backend source lives in backend/src/__BACKEND_PACKAGE_NAME__/. Frontend source lives in frontend/src/.
 
+    uv run scripts/dev.py
     uv run scripts/check.py
     uv run scripts/fix.py
     uv --directory backend run uvicorn __BACKEND_PACKAGE_NAME__.main:app --reload
