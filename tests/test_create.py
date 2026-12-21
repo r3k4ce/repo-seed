@@ -537,7 +537,9 @@ def test_web_files(tmp_path: Path) -> None:
     )
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
-    assert '"lint:fix": "eslint . --fix",' in package
+    assert '"build": "tsc -b && vite build",' in package
+    assert '"build:bundle": "vite build",' in package
+    assert '"lint:fix": "eslint . --fix --max-warnings=0",' in package
     assert f'"node": ">={VERSIONS["NODE_MIN"]}"' in package
     assert f'"react": "{VERSIONS["NPM_REACT"]}",' in package
     assert '<script type="module" src="/src/main.tsx"></script>' in (

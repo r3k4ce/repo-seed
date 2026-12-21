@@ -122,10 +122,9 @@ def main() -> None:
             Step(("uv", "run", "pyright"), BACKEND, "backend"),
             Step(("uv", "run", "pytest"), BACKEND, "backend"),
             Step(("npm", "run", "lint:fix"), FRONTEND, "frontend"),
-            Step(("npm", "run", "lint"), FRONTEND, "frontend"),
             Step(("npm", "run", "typecheck"), FRONTEND, "frontend"),
             Step(("npm", "run", "test"), FRONTEND, "frontend"),
-            Step(("npm", "run", "build"), FRONTEND, "frontend"),
+            Step(("npm", "run", "build:bundle"), FRONTEND, "frontend"),
         ],
         description="Apply automatic fixes, then run the checks.",
     )

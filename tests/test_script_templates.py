@@ -6,7 +6,10 @@ written in Python and placed alone on PATH. Every fake logs
 when ``<tool> <args>`` matches a line in ``$FAKE_FAIL_ON``.
 """
 
+import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -17,7 +20,10 @@ from pathlib import Path
 
 import pytest
 
+from reposeed.cli import parse_args
+from reposeed.create import create
 from reposeed.profiles import PROFILES as SCAFFOLD_PROFILES
+from tests.fakes import FakeRunner
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "src" / "reposeed" / "templates" / "scripts"
@@ -133,17 +139,16 @@ def _expected_python_steps(profile: str, task: str, project_name: str) -> list[s
 
 
 def _expected_frontend_steps(profile: str, task: str) -> list[str]:
-    prefix = ["npm run lint:fix"] if task == "fix" else []
+    lint_step = "npm run lint:fix" if task == "fix" else "npm run lint"
     npm_steps = {
         "base": [],
-        "web": [*prefix, "npm run lint", "npm run typecheck", "npm run test", "npm run build"],
+        "web": [lint_step, "npm run typecheck", "npm run test", "npm run build:bundle"],
         "game": [
-            *prefix,
-            "npm run lint",
+            lint_step,
             "npm run typecheck",
             "npm run test --if-present",
             "npm run test:e2e --if-present",
-            "npm run build",
+            "npm run build:bundle",
         ],
     }[profile]
     return [f"{step} | cwd=frontend | venv=unset" for step in npm_steps]
@@ -556,3 +561,71 @@ def test_web_dev_sigint_terminates_both(tmp_path: Path) -> None:
     npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
     assert _wait_for_pid_gone(uv_pid)
     assert _wait_for_pid_gone(npm_pid)
+
+
+def _expand_npm_commands(
+    npm_invocations: Sequence[str], scripts: dict[str, str]
+) -> list[list[str]]:
+    """Expand ``npm run <script> ...`` commands into individual shell subcommand token lists."""
+    expanded: list[list[str]] = []
+    for invocation in npm_invocations:
+        tokens = shlex.split(invocation)
+        if len(tokens) >= 3 and tokens[:2] == ["npm", "run"]:
+            script_body = scripts.get(tokens[2], "")
+            for segment in re.split(r"\s*(?:&&|\|\||;)\s*", script_body):
+                part_tokens = shlex.split(segment)
+                if part_tokens:
+                    expanded.append(part_tokens)
+    return expanded
+
+
+def _ci_frontend_npm_invocations(ci_text: str) -> list[str]:
+    frontend_section = ci_text.split("\n  frontend:\n", maxsplit=1)[1]
+    return re.findall(r"npm run [A-Za-z0-9:_-]+", frontend_section)
+
+
+@pytest.mark.parametrize("profile", SPLIT_PROFILES)
+def test_frontend_workflows_deduplicate_tsc_and_eslint(tmp_path: Path, profile: str) -> None:
+    project = tmp_path / "demo-app"
+    project.mkdir()
+    create(
+        parse_args(["--name", "demo-app", "--profile", profile]),
+        FakeRunner(project),
+        project,
+        tmp_path,
+    )
+
+    package = json.loads((project / "frontend/package.json").read_text(encoding="utf-8"))
+    scripts: dict[str, str] = package["scripts"]
+    assert scripts["build"] == "tsc -b && vite build"
+    assert scripts["build:bundle"] == "vite build"
+    assert scripts["typecheck"] == "tsc -b"
+    if profile == "web":
+        assert "--max-warnings=0" in scripts["lint:fix"]
+
+    workflows: dict[str, list[str]] = {}
+    for task in TASKS:
+        bin_dir, log = _fake_tools(tmp_path / f"tools-{task}")
+        completed = _run(bin_dir, project, task, args=("--frontend",))
+        assert completed.returncode == 0, completed.stderr
+        workflows[f"scripts/{task}.py"] = [call.split(" | ", 1)[0] for call in _calls(log)]
+
+    pre_commit = (project / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "entry: uv run scripts/check.py" in pre_commit
+    workflows["pre-push"] = workflows["scripts/check.py"]
+
+    ci_text = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflows["ci.yml"] = _ci_frontend_npm_invocations(ci_text)
+
+    for workflow_name, invocations in workflows.items():
+        subcommands = _expand_npm_commands(invocations, scripts)
+        tsc_count = sum(1 for cmd in subcommands if cmd[0] == "tsc")
+        eslint_count = sum(1 for cmd in subcommands if cmd[0] == "eslint")
+        vite_build_count = sum(1 for cmd in subcommands if cmd[:2] == ["vite", "build"])
+        assert tsc_count == 1, f"{profile} {workflow_name}: expected 1 tsc run, got {tsc_count}"
+        assert eslint_count == 1, (
+            f"{profile} {workflow_name}: expected 1 eslint run, got {eslint_count}"
+        )
+        assert vite_build_count == 1, (
+            f"{profile} {workflow_name}: expected 1 vite build run, got {vite_build_count}"
+        )

@@ -124,7 +124,7 @@ def main() -> None:
             Step(("npm", "run", "typecheck"), FRONTEND, "frontend"),
             Step(("npm", "run", "test", "--if-present"), FRONTEND, "frontend"),
             Step(("npm", "run", "test:e2e", "--if-present"), FRONTEND, "frontend"),
-            Step(("npm", "run", "build"), FRONTEND, "frontend"),
+            Step(("npm", "run", "build:bundle"), FRONTEND, "frontend"),
         ],
         description="Run the project checks.",
     )
