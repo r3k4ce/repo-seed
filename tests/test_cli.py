@@ -102,6 +102,13 @@ def test_parse_args_profiles(profile: str) -> None:
     assert parse_args(["--profile", profile]).profile == profile
 
 
+def test_parse_args_skip_if_exists() -> None:
+    assert parse_args([]).skip_if_exists is False
+    options = parse_args(["--skip-if-exists"])
+    assert options.skip_if_exists is True
+    assert options.force is False
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -111,6 +118,7 @@ def test_parse_args_profiles(profile: str) -> None:
         ["--bogus"],
         ["--prof", "web"],
         ["--playwright", "--no-playwright"],
+        ["--force", "--skip-if-exists"],
         ["a", "b"],
     ],
 )
@@ -138,6 +146,7 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--no-playwright" in out
     assert "--keep-on-error" in out
     assert "--force" in out
+    assert "--skip-if-exists" in out
     assert "--dry-run" in out
     assert "--profile {base,desktop,web,game}" in out
     assert "Pyright type-checking strictness (from off to strict)." in out
@@ -710,6 +719,7 @@ def test_main_tty_abort_on_decline_confirmation(
         ["--no-git"],
         ["--playwright"],
         ["--no-playwright"],
+        ["--skip-if-exists"],
         ["--name", "demo"],
     ],
 )
