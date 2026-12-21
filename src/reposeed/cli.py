@@ -180,10 +180,28 @@ def parse_args(argv: Sequence[str] | None = None) -> Options:
     return _options_from_namespace(namespace, Path.cwd())
 
 
+def _write_stderr(text: str) -> None:
+    """Write ``text`` to ``sys.stderr``, replacing characters unencodable by legacy consoles."""
+    try:
+        sys.stderr.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stderr.encoding or "utf-8"
+        safe = text.encode(encoding, errors="replace").decode(encoding)
+        sys.stderr.write(safe)
+    sys.stderr.flush()
+
+
+def _print_command_tail(error: CommandError) -> None:
+    for line in error.output_tail:
+        _write_stderr(f"  {line}\n")
+
+
 def _fail(code: int, error: BaseException | None = None) -> int:
     """Print ``error: <error>`` to stderr and return ``code``."""
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
+        if isinstance(error, CommandError) and error.output_tail:
+            _print_command_tail(error)
     return code
 
 
@@ -221,6 +239,8 @@ def _report_scaffold_error(failure: "ScaffoldError") -> int:
         code = 1
     if not isinstance(cause, KeyboardInterrupt):
         print(f"error: {cause}", file=sys.stderr)
+        if isinstance(cause, CommandError) and cause.output_tail:
+            _print_command_tail(cause)
     print(
         _recovery_message(
             failure.target,

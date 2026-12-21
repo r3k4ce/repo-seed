@@ -122,6 +122,11 @@ def test_command_error_fields() -> None:
     error = CommandError(["uv", "init"], 3)
     assert error.command == ("uv", "init")
     assert error.code == 3
+    assert error.output_tail == ()
+
+    with_tail = CommandError(["uv", "add", "fastapi"], 1, ["line 1", "line 2"])
+    assert with_tail.output_tail == ("line 1", "line 2")
+    assert str(with_tail) == "'uv add fastapi' failed with exit code 1"
 
 
 def test_subprocess_runner_missing_tool(tmp_path: Path) -> None:
@@ -169,7 +174,33 @@ def test_subprocess_runner_run_prefixed_failure(
             "frontend",
         )
     assert info.value.code == 9
+    assert info.value.output_tail == ("boom",)
     assert capsys.readouterr().out == "[frontend] boom\n"
+
+
+def test_subprocess_runner_run_prefixed_captures_bounded_tail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    script = (
+        "import sys\n"
+        "for i in range(1, 36):\n"
+        "    print(f'line-{i}')\n"
+        "    if i % 5 == 0:\n"
+        "        print('   ')\n"
+        "        print('')\n"
+        "sys.exit(4)\n"
+    )
+    runner = SubprocessRunner()
+    with pytest.raises(CommandError) as info:
+        runner.run_prefixed([sys.executable, "-c", script], tmp_path, "backend")
+
+    assert info.value.code == 4
+    assert info.value.output_tail == tuple(f"line-{i}" for i in range(11, 36))
+    streamed = capsys.readouterr().out
+    assert "[backend] line-1\n" in streamed
+    assert "[backend] line-35\n" in streamed
 
 
 def test_subprocess_runner_run_prefixed_concurrent_output(
@@ -262,3 +293,175 @@ def test_subprocess_runner_run_prefixed_cp1252_stdout(
 
     stream.flush()
     assert buffer.getvalue().decode("cp1252") == "[frontend] |?| ?\n"
+
+
+def test_subprocess_runner_terminate_active_stops_descendant_tree(tmp_path: Path) -> None:
+    import os
+    import sys
+    import threading
+    import time
+
+    pid_file = tmp_path / "grandchild.pid"
+    parent_script = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "print('spawned', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    runner = SubprocessRunner()
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            runner.run_prefixed(
+                [sys.executable, "-c", parent_script, str(pid_file)],
+                tmp_path,
+                "frontend",
+            )
+        except CommandError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not pid_file.exists():
+        time.sleep(0.02)
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    runner.terminate_active()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], CommandError)
+
+    if sys.platform != "win32":
+        check_deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < check_deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            except PermissionError:
+                alive = True
+            time.sleep(0.02)
+        assert not alive
+
+
+def test_subprocess_runner_terminate_active_escalates_on_sigterm_ignore(tmp_path: Path) -> None:
+    import signal
+    import sys
+    import threading
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("SIGTERM ignore test is POSIX-specific")
+
+    ready_file = tmp_path / "ready.txt"
+    script = (
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).write_text('ok', encoding='utf-8')\n"
+        "time.sleep(30)\n"
+    )
+    runner = SubprocessRunner()
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            runner.run_prefixed(
+                [sys.executable, "-c", script, str(ready_file)],
+                tmp_path,
+                "backend",
+            )
+        except CommandError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not ready_file.exists():
+        time.sleep(0.02)
+    assert ready_file.exists()
+
+    started = time.monotonic()
+    runner.terminate_active()
+    thread.join(timeout=5.0)
+    elapsed = time.monotonic() - started
+    assert not thread.is_alive()
+    assert elapsed < 5.0
+    assert len(errors) == 1
+    assert isinstance(errors[0], CommandError)
+    assert errors[0].code == -signal.SIGKILL
+
+
+def test_subprocess_runner_cancelled_stops_spawned_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import time
+
+    import reposeed.tools as tools_mod
+
+    runner = SubprocessRunner()
+    runner.terminate_active()
+    started = time.monotonic()
+    with pytest.raises(CommandError):
+        runner.run_prefixed([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, "b")
+    assert time.monotonic() - started < 2.0
+
+    # Also verify a child whose spawn races with terminate_active is stopped immediately.
+    racing_runner = SubprocessRunner()
+    real_spawn = tools_mod._spawn_prefixed  # pyright: ignore[reportPrivateUsage]
+
+    def racing_spawn(argv: Sequence[str], cwd: Path) -> object:
+        proc = real_spawn(argv, cwd)
+        racing_runner.terminate_active()
+        return proc
+
+    monkeypatch.setattr(tools_mod, "_spawn_prefixed", racing_spawn)
+    started = time.monotonic()
+    with pytest.raises(CommandError):
+        racing_runner.run_prefixed(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            tmp_path,
+            "b",
+        )
+    assert time.monotonic() - started < 3.0
+
+
+def test_subprocess_runner_write_line_synchronized(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    runner = SubprocessRunner()
+    script = (
+        "import time\n"
+        "for i in range(15):\n"
+        "    print(f'stream-{i}', flush=True)\n"
+        "    time.sleep(0.002)\n"
+    )
+
+    def emit_banners() -> None:
+        for i in range(5):
+            runner.write_line(f"Banner {i}...")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(
+            runner.run_prefixed, [sys.executable, "-c", script], tmp_path, "backend"
+        )
+        f2 = executor.submit(emit_banners)
+        f1.result()
+        f2.result()
+
+    lines = capsys.readouterr().out.splitlines()
+    streamed = [line for line in lines if line.startswith("[backend] ")]
+    banners = [line for line in lines if line.startswith("Banner ")]
+    assert len(lines) == len(streamed) + len(banners)
+    assert streamed == [f"[backend] stream-{i}" for i in range(15)]
+    assert banners == [f"Banner {i}..." for i in range(5)]

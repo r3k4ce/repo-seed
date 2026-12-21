@@ -409,20 +409,42 @@ def test_web_calls(tmp_path: Path) -> None:
     )
 
 
+def _assert_split_stdout(
+    output: str,
+    *,
+    header: str,
+    backend_banners: Sequence[str],
+    frontend_banners: Sequence[str],
+    footer: Sequence[str],
+) -> None:
+    lines = output.splitlines()
+    assert lines[0] == header
+    assert lines[-len(footer) :] == list(footer)
+    middle = lines[1 : -len(footer)]
+    assert [line for line in middle if line in backend_banners] == list(backend_banners)
+    assert [line for line in middle if line in frontend_banners] == list(frontend_banners)
+    assert len(middle) == len(backend_banners) + len(frontend_banners)
+
+
 def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _create(WEB, _project(tmp_path))
     captured = capsys.readouterr()
-    assert captured.out == (
-        "Creating web project: demo-app (FastAPI backend, React TypeScript frontend)\n"
-        "Adding backend runtime dependencies...\n"
-        "Adding backend dev tooling...\n"
-        "Installing frontend dependencies...\n"
-        "Installing pre-commit and pre-push hooks...\n"
-        "\n"
-        "Done. Next:\n"
-        "  uv run scripts/check.py\n"
-        "  uv --directory backend run uvicorn demo_app_backend.main:app --reload\n"
-        "  npm --prefix frontend run dev\n"
+    _assert_split_stdout(
+        captured.out,
+        header="Creating web project: demo-app (FastAPI backend, React TypeScript frontend)",
+        backend_banners=[
+            "Adding backend runtime dependencies...",
+            "Adding backend dev tooling...",
+        ],
+        frontend_banners=["Installing frontend dependencies..."],
+        footer=[
+            "Installing pre-commit and pre-push hooks...",
+            "",
+            "Done. Next:",
+            "  uv run scripts/check.py",
+            "  uv --directory backend run uvicorn demo_app_backend.main:app --reload",
+            "  npm --prefix frontend run dev",
+        ],
     )
     assert captured.err == ""
 
@@ -568,18 +590,25 @@ def test_game_calls(tmp_path: Path) -> None:
 def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _create(GAME, _project(tmp_path))
     captured = capsys.readouterr()
-    assert captured.out == (
-        "Creating game project: demo-app (FastAPI backend, Phaser game frontend)\n"
-        "Adding backend runtime dependencies...\n"
-        "Adding backend dev tooling...\n"
-        "Installing frontend dependencies...\n"
-        "Installing Playwright Chromium...\n"
-        "Installing pre-commit and pre-push hooks...\n"
-        "\n"
-        "Done. Next:\n"
-        "  uv run scripts/check.py\n"
-        "  uv --directory backend run uvicorn demo_app_backend.main:app --reload\n"
-        "  npm --prefix frontend run dev\n"
+    _assert_split_stdout(
+        captured.out,
+        header="Creating game project: demo-app (FastAPI backend, Phaser game frontend)",
+        backend_banners=[
+            "Adding backend runtime dependencies...",
+            "Adding backend dev tooling...",
+        ],
+        frontend_banners=[
+            "Installing frontend dependencies...",
+            "Installing Playwright Chromium...",
+        ],
+        footer=[
+            "Installing pre-commit and pre-push hooks...",
+            "",
+            "Done. Next:",
+            "  uv run scripts/check.py",
+            "  uv --directory backend run uvicorn demo_app_backend.main:app --reload",
+            "  npm --prefix frontend run dev",
+        ],
     )
     assert captured.err == ""
 
@@ -1657,5 +1686,202 @@ def test_split_install_both_fail_surfaces_first_error_after_both_finish(tmp_path
     assert backend_finished.is_set()
     assert isinstance(info.value.cause, CommandError)
     assert info.value.cause.code == 11
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_backend_failure_terminates_and_skips_playwright(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    npm_started = threading.Event()
+    terminated = threading.Event()
+
+    class CancellingGameRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                npm_started.set()
+                assert terminated.wait(timeout=5.0)
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                assert npm_started.wait(timeout=5.0)
+                raise CommandError(command, 5, output_tail=["backend failed"])
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    runner = CancellingGameRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 5
+    assert info.value.cause.output_tail == ("backend failed",)
+    assert not any("playwright" in call for call in runner.calls)
+    out = capsys.readouterr().out
+    assert "Installing Playwright Chromium..." not in out
+    assert "Adding backend dev tooling..." not in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_frontend_failure_skips_second_uv_add(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    uv_started = threading.Event()
+    terminated = threading.Event()
+
+    class CancellingWebRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"] and "--frozen" in command:
+                uv_started.set()
+                assert terminated.wait(timeout=5.0)
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["npm", "install"]:
+                assert uv_started.wait(timeout=5.0)
+                raise CommandError(command, 6, output_tail=["npm ERR! E404"])
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    runner = CancellingWebRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(WEB, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 6
+    uv_adds = [call for call in runner.calls if call.startswith("uv add ")]
+    assert len(uv_adds) == 1
+    out = capsys.readouterr().out
+    assert "Adding backend dev tooling..." not in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_subprocess_failure_terminates_sibling_and_preserves_tail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from reposeed.tools import SubprocessRunner
+
+    project = _project(tmp_path)
+    sibling_ready = tmp_path / "sibling.ready"
+    real_runner = SubprocessRunner()
+
+    class HybridSplitRunner(FakeRunner):
+        def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                script = (
+                    "import pathlib, sys, time\n"
+                    "pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n"
+                    "print('npm working...', flush=True)\n"
+                    "time.sleep(30)\n"
+                )
+                real_runner.run_prefixed(
+                    [sys.executable, "-c", script, str(sibling_ready)], cwd, prefix
+                )
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not sibling_ready.exists():
+                    time.sleep(0.02)
+                script = (
+                    "import sys\n"
+                    "print('resolving packages...', flush=True)\n"
+                    "print('error: Failed to download fastapi', file=sys.stderr, flush=True)\n"
+                    "sys.exit(4)\n"
+                )
+                real_runner.run_prefixed([sys.executable, "-c", script], cwd, prefix)
+                return
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            real_runner.terminate_active()
+
+        def write_line(self, line: str) -> None:
+            real_runner.write_line(line)
+
+    started = time.monotonic()
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, HybridSplitRunner(project), project, tmp_path / "home")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 4
+    assert info.value.cause.output_tail == (
+        "resolving packages...",
+        "error: Failed to download fastapi",
+    )
+    out = capsys.readouterr().out
+    assert "Installing Playwright Chromium..." not in out
+    assert "[backend] error: Failed to download fastapi\n" in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_keyboard_interrupt_cancels_terminates_and_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    both_started = threading.Barrier(2, timeout=5.0)
+    terminated = threading.Event()
+    workers_done = [False, False]
+    done_at_rollback: list[list[bool]] = []
+
+    class InterruptibleRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                both_started.wait()
+                assert terminated.wait(timeout=5.0)
+                workers_done[0] = True
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["npm", "install"]:
+                both_started.wait()
+                assert terminated.wait(timeout=5.0)
+                workers_done[1] = True
+                super().run(command, cwd)
+                return
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    real_wait = reposeed.create.wait
+    interrupted = False
+
+    def interrupting_wait(*args: object, **kwargs: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return real_wait(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(reposeed.create, "wait", interrupting_wait)
+    real_rollback = reposeed.rollback.RollbackTracker.rollback
+
+    def checked_rollback(self: reposeed.rollback.RollbackTracker) -> bool:
+        done_at_rollback.append(list(workers_done))
+        return real_rollback(self)
+
+    monkeypatch.setattr(reposeed.rollback.RollbackTracker, "rollback", checked_rollback)
+
+    runner = InterruptibleRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, KeyboardInterrupt)
+    assert done_at_rollback == [[True, True]]
+    assert not any("playwright" in call for call in runner.calls)
     assert info.value.cleanup_status == "cleaned"
     assert list(project.iterdir()) == []
