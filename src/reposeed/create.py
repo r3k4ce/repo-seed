@@ -20,7 +20,15 @@ from reposeed.naming import (
     parse_ruff_target,
     project_name,
 )
-from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
+from reposeed.profiles import (
+    PIN_PACKAGES,
+    PROFILES,
+    Profile,
+    UvAdd,
+    include_file,
+    playwright_context,
+    uses_playwright,
+)
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
 from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
 from reposeed.tools import CommandError, Runner, SetupError, require_node, require_uv
@@ -167,6 +175,13 @@ def _context(
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
     context.update(profile.template_context)
+    context.update(
+        playwright_context(
+            profile,
+            enabled=uses_playwright(profile, options.playwright),
+            versions=versions,
+        )
+    )
     return context
 
 
@@ -244,6 +259,10 @@ class _PlannedCommand:
 def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Preflight:
     """Run all read-only validations before touching the filesystem."""
     profile = PROFILES[options.profile]
+    if options.playwright is not None and not profile.needs_node:
+        raise SetupError(
+            "--playwright/--no-playwright only applies to profiles with a frontend (web, game)."
+        )
     root = _resolve_root(options, cwd)
     _check_folder(root, home, force=options.force)
     project, used_default_name = _resolve_project_name(options)
@@ -336,8 +355,13 @@ def _plan_files(
     profile: Profile, options: "Options", context: Mapping[str, str]
 ) -> list[_PlannedFile]:
     planned: list[_PlannedFile] = []
+    playwright_enabled = uses_playwright(profile, options.playwright)
     for spec in profile.files:
-        if spec.when == "github_actions" and options.no_github_actions:
+        if not include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright_enabled,
+        ):
             continue
         text = render(read_template(spec.template), context, source=spec.template)
         dest = render(spec.dest, context, source=spec.dest)
@@ -408,13 +432,13 @@ def _init_python(
             runner.run(["git", "init"], root)
 
 
-def _frontend_commands(profile: Profile) -> list[_PlannedCommand]:
+def _frontend_commands(profile: Profile, *, playwright: bool) -> list[_PlannedCommand]:
     commands: list[_PlannedCommand] = []
     if profile.npm_install:
         commands.append(
             _PlannedCommand(("npm", "install", "--no-audit", "--legacy-peer-deps"), FRONTEND)
         )
-    if profile.playwright:
+    if playwright:
         commands.append(
             _PlannedCommand(("npm", "exec", "playwright", "install", "chromium"), FRONTEND)
         )
@@ -472,7 +496,9 @@ def _plan_commands(
             )
         )
 
-    commands.extend(_frontend_commands(profile))
+    commands.extend(
+        _frontend_commands(profile, playwright=uses_playwright(profile, options.playwright))
+    )
 
     will_have_git = (root / ".git").is_dir() or (
         not options.no_git and (profile.layout == "single" or has_git)
@@ -510,6 +536,7 @@ def _install_frontend(
     runner: Runner,
     root: Path,
     *,
+    playwright: bool,
     split: _SplitContext | None = None,
 ) -> None:
     frontend = root / FRONTEND
@@ -521,7 +548,7 @@ def _install_frontend(
         _run_command(
             runner, ["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend, prefix=prefix
         )
-    if profile.playwright:
+    if playwright:
         if split is not None and split.cancel.is_set():
             return
         _say_step("Installing Playwright Chromium...", runner, split)
@@ -555,7 +582,7 @@ def _wait_first_error(
     return first_error
 
 
-def _install_split_dependencies(prepared: _Preflight, runner: Runner) -> None:
+def _install_split_dependencies(prepared: _Preflight, runner: Runner, *, playwright: bool) -> None:
     profile = prepared.profile
     cancel = threading.Event()
     output_lock = threading.Lock()
@@ -574,6 +601,7 @@ def _install_split_dependencies(prepared: _Preflight, runner: Runner) -> None:
             profile,
             runner,
             prepared.root,
+            playwright=playwright,
             split=frontend_split,
         )
         first_error = _wait_first_error((backend_future, frontend_future), runner, cancel)
@@ -657,8 +685,13 @@ def _backup_known_files(
     """Back up pre-existing files that ``uv init`` or ``_write_files`` may modify."""
     for name in (".gitignore", "README.md", ".python-version"):
         tracker.backup(root / name)
+    playwright_enabled = uses_playwright(profile, options.playwright)
     for spec in profile.files:
-        if spec.when == "github_actions" and options.no_github_actions:
+        if not include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright_enabled,
+        ):
             continue
         tracker.backup(root / render(spec.dest, context, source=spec.dest))
 
@@ -687,6 +720,7 @@ def _scaffold_files_and_deps(
     runner: Runner,
     tracker: RollbackTracker | None,
 ) -> None:
+    playwright_enabled = uses_playwright(prepared.profile, options.playwright)
     if prepared.profile.layout == "split":
         frontend_prefix = f"{FRONTEND}/"
         _write_files(
@@ -696,7 +730,7 @@ def _scaffold_files_and_deps(
             dest_predicate=lambda dest: dest.startswith(frontend_prefix),
         )
         _sync_tracker(tracker)
-        _install_split_dependencies(prepared, runner)
+        _install_split_dependencies(prepared, runner, playwright=playwright_enabled)
         _sync_tracker(tracker)
         _write_files(
             prepared,
@@ -712,7 +746,7 @@ def _scaffold_files_and_deps(
     _write_files(prepared, options, tracker)
     write_metadata(prepared.root, prepared.profile, options, prepared.versions)
     _sync_tracker(tracker)
-    _install_frontend(prepared.profile, runner, prepared.root)
+    _install_frontend(prepared.profile, runner, prepared.root, playwright=playwright_enabled)
     _sync_tracker(tracker)
 
 

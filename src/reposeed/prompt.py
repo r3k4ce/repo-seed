@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from reposeed.profiles import PROFILES
+from reposeed.profiles import PROFILES, uses_playwright
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
@@ -79,6 +79,13 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
     github_actions = _prompt_bool(
         "Generate GitHub Actions workflow?", default=not defaults.no_github_actions
     )
+    profile_spec = PROFILES[profile]
+    playwright: bool | None = defaults.playwright
+    if profile_spec.needs_node:
+        playwright = _prompt_bool(
+            "Add Playwright E2E tests?",
+            default=uses_playwright(profile_spec, defaults.playwright),
+        )
 
     chosen = replace(
         defaults,
@@ -89,6 +96,7 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
         no_git=not use_git,
         no_install_hooks=not install_hooks,
         no_github_actions=not github_actions,
+        playwright=playwright,
     )
 
     print("\nSummary:")
@@ -99,6 +107,8 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
     print(f"  Git init:       {_format_bool(not chosen.no_git)}")
     print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
     print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
+    if profile_spec.needs_node and chosen.playwright is not None:
+        print(f"  Playwright E2E: {_format_bool(chosen.playwright)}")
 
     if not _prompt_bool("\nProceed with scaffolding?", default=True):
         return None

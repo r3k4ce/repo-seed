@@ -10,7 +10,7 @@ from typing import Literal
 from reposeed import __version__
 from reposeed.create import build_context
 from reposeed.metadata import Metadata, load_metadata, profile_versions
-from reposeed.profiles import PROFILES
+from reposeed.profiles import PROFILES, include_file, uses_playwright
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
 
@@ -151,8 +151,13 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
     context = build_context(profile, options, current_versions)
     file_drifts: list[FileDrift] = []
 
+    playwright_enabled = uses_playwright(profile, options.playwright)
     for spec in profile.files:
-        if spec.when == "github_actions" and options.no_github_actions:
+        if not include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright_enabled,
+        ):
             continue
         rel_path = render(spec.dest, context, source=spec.dest)
         if not _matches_only(rel_path, only):

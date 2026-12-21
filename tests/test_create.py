@@ -2065,3 +2065,105 @@ def test_split_install_keyboard_interrupt_cancels_terminates_and_waits(
     assert not any("playwright" in call for call in runner.calls)
     assert info.value.cleanup_status == "cleaned"
     assert list(project.iterdir()) == []
+
+
+def test_web_with_playwright_installs_and_wires_e2e(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(WEB, playwright=True), project)
+    frontend_calls = [call for call in runner.calls if call.endswith(" | frontend")]
+    assert frontend_calls == [NPM_INSTALL, PLAYWRIGHT_INSTALL]
+
+    assert (project / "frontend/playwright.config.ts").is_file()
+    spec = (project / "frontend/tests/web-smoke.spec.ts").read_text(encoding="utf-8")
+    assert "/api/health" in spec
+    assert "demo-app" in spec
+    assert "__PROJECT_NAME__" not in spec
+
+    package = (project / "frontend/package.json").read_text(encoding="utf-8")
+    assert '"test:e2e": "playwright test",' in package
+    assert f'"@playwright/test": "{VERSIONS["NPM_PLAYWRIGHT_TEST"]}",' in package
+    assert "__" not in package
+
+    vite = (project / "frontend/vite.config.ts").read_text(encoding="utf-8")
+    assert 'include: ["src/**/*.{test,spec}.{ts,tsx}"]' in vite
+    assert "__" not in vite
+
+    eslint = (project / "frontend/eslint.config.js").read_text(encoding="utf-8")
+    assert "playwright-report" in eslint
+    assert "globals.node" in eslint
+    assert "react-hooks/rules-of-hooks" in eslint
+    assert "__" not in eslint
+
+    gitignore = (project / ".gitignore").read_text(encoding="utf-8")
+    assert "playwright-report/" in gitignore
+    assert "test-results/" in gitignore
+    assert "__GITIGNORE_PLAYWRIGHT__" not in gitignore
+
+    readme = (project / "README.md").read_text(encoding="utf-8")
+    assert "    npm --prefix frontend exec playwright install chromium\n" in readme
+
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "Install Playwright Chromium" in ci
+    assert "npm run test" in ci
+    assert "npm run test:e2e" in ci
+
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
+        "scripts/game/check.py"
+    )
+    assert (project / "scripts/fix.py").read_text(encoding="utf-8") == read_template(
+        "scripts/game/fix.py"
+    )
+
+
+def test_game_without_playwright_omits_e2e(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    runner = _create(replace(GAME, playwright=False), project)
+    frontend_calls = [call for call in runner.calls if call.endswith(" | frontend")]
+    assert frontend_calls == [NPM_INSTALL]
+
+    assert not (project / "frontend/playwright.config.ts").exists()
+    assert not (project / "frontend/tests/game-smoke.spec.ts").exists()
+
+    package = (project / "frontend/package.json").read_text(encoding="utf-8")
+    assert "test:e2e" not in package
+    assert "@playwright/test" not in package
+    assert "__" not in package
+
+    readme = (project / "README.md").read_text(encoding="utf-8")
+    assert "playwright" not in readme
+
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "Install Playwright Chromium" not in ci
+    assert "test:e2e" not in ci
+
+    gitignore = (project / ".gitignore").read_text(encoding="utf-8")
+    assert "playwright-report/" not in gitignore
+    assert "test-results/" not in gitignore
+    assert "__GITIGNORE_PLAYWRIGHT__" not in gitignore
+
+    eslint = (project / "frontend/eslint.config.js").read_text(encoding="utf-8")
+    assert "playwright-report" not in eslint
+    assert "globals.node" not in eslint
+    assert "__" not in eslint
+
+
+@pytest.mark.parametrize("profile", ["base", "desktop"])
+@pytest.mark.parametrize("playwright", [True, False])
+def test_playwright_flag_rejected_on_single_layout_profiles(
+    tmp_path: Path, profile: str, playwright: bool
+) -> None:
+    project = _project(tmp_path)
+    options = replace(BASE, profile=profile, playwright=playwright)
+    with pytest.raises(SetupError, match="--playwright/--no-playwright"):
+        create(options, FakeRunner(project), project, tmp_path / "home")
+
+
+def test_dry_run_web_with_playwright_includes_chromium(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    create(replace(WEB, playwright=True, dry_run=True), FakeRunner(project), project, tmp_path)
+    out = capsys.readouterr().out
+    assert "  [frontend] npm exec playwright install chromium" in out
+    assert "  [write] frontend/playwright.config.ts" in out
+    assert "  [write] frontend/tests/web-smoke.spec.ts" in out

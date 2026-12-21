@@ -9,7 +9,7 @@ from typing import cast
 
 from reposeed import __version__
 from reposeed.cli import TYPE_MODES, Options
-from reposeed.profiles import PROFILES, Profile
+from reposeed.profiles import PROFILES, Profile, include_file, uses_playwright
 from reposeed.render import read_template, write_file
 from reposeed.versions import VersionsError
 
@@ -41,10 +41,17 @@ def profile_versions(
     keys: set[str] = {"UV_MIN"}
     if profile.needs_node:
         keys.add("NODE_MIN")
+    playwright_enabled = uses_playwright(profile, options.playwright)
+    if playwright_enabled:
+        keys.add("NPM_PLAYWRIGHT_TEST")
     for add in profile.uv_adds:
         keys.update(add.pins)
     for spec in profile.files:
-        if spec.when == "github_actions" and options.no_github_actions:
+        if not include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright_enabled,
+        ):
             continue
         for text in (read_template(spec.template), spec.dest):
             keys.update(_PIN_TOKEN.findall(text))
@@ -70,18 +77,21 @@ def build_metadata(profile: Profile, options: Options, versions: Mapping[str, st
 
 def format_metadata(metadata: Metadata) -> str:
     """Serialize ``metadata`` deterministically with sorted keys and 2-space indent."""
+    options_payload: dict[str, object] = {
+        "name": metadata.options.name,
+        "python": metadata.options.python,
+        "type_mode": metadata.options.type_mode,
+        "no_git": metadata.options.no_git,
+        "no_install_hooks": metadata.options.no_install_hooks,
+        "no_github_actions": metadata.options.no_github_actions,
+    }
+    if metadata.options.playwright is not None:
+        options_payload["playwright"] = metadata.options.playwright
     payload: dict[str, object] = {
         "schema_version": metadata.schema_version,
         "reposeed_version": metadata.reposeed_version,
         "profile": metadata.profile,
-        "options": {
-            "name": metadata.options.name,
-            "python": metadata.options.python,
-            "type_mode": metadata.options.type_mode,
-            "no_git": metadata.options.no_git,
-            "no_install_hooks": metadata.options.no_install_hooks,
-            "no_github_actions": metadata.options.no_github_actions,
-        },
+        "options": options_payload,
         "versions": dict(sorted(metadata.versions.items())),
     }
     return json.dumps(payload, indent=2, sort_keys=True)
@@ -187,6 +197,9 @@ def load_metadata(root: Path) -> Metadata:
             f"(expected one of: {known_modes})."
         )
 
+    playwright: bool | None = None
+    if "playwright" in raw_options:
+        playwright = _require_bool(raw_options, "playwright")
     options = Options(
         name=_require_str(raw_options, "name"),
         python=_require_str(raw_options, "python"),
@@ -195,6 +208,7 @@ def load_metadata(root: Path) -> Metadata:
         no_git=_require_bool(raw_options, "no_git"),
         no_install_hooks=_require_bool(raw_options, "no_install_hooks"),
         no_github_actions=_require_bool(raw_options, "no_github_actions"),
+        playwright=playwright,
     )
 
     return Metadata(

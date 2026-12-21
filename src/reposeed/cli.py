@@ -37,6 +37,7 @@ class Options:
     force: bool = False
     name_from_cwd: bool = False
     dry_run: bool = False
+    playwright: bool | None = None
 
 
 def _help_epilog() -> str:
@@ -105,6 +106,21 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip GitHub Actions workflow generation.",
     )
+    playwright_group = parser.add_mutually_exclusive_group()
+    playwright_group.add_argument(
+        "--playwright",
+        dest="playwright",
+        action="store_true",
+        default=None,
+        help="Include Playwright E2E tests (web/game profiles; default off for web, on for game).",
+    )
+    playwright_group.add_argument(
+        "--no-playwright",
+        dest="playwright",
+        action="store_false",
+        default=None,
+        help="Skip Playwright E2E tests (web/game profiles).",
+    )
     parser.add_argument(
         "--keep-on-error",
         action="store_true",
@@ -161,6 +177,7 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
         force=bool(namespace.force),
         name_from_cwd=name is None,
         dry_run=bool(namespace.dry_run),
+        playwright=namespace.playwright,
     )
 
 
@@ -177,6 +194,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.no_git,
             namespace.no_install_hooks,
             namespace.no_github_actions,
+            namespace.playwright is not None,
             namespace.keep_on_error,
             namespace.force,
             namespace.dry_run,

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from reposeed.profiles import PROFILES
+from reposeed.profiles import PROFILES, playwright_context
 from reposeed.render import TemplateError, append_file, read_template, render, write_file
 from reposeed.versions import bundled_versions
 
@@ -43,9 +43,11 @@ def _full_context() -> dict[str, str]:
         "RUFF_TARGET": "py312",
         "TYPE_MODE": "strict",
     }
-    context.update({f"PIN_{key}": value for key, value in bundled_versions().items()})
+    versions = bundled_versions()
+    context.update({f"PIN_{key}": value for key, value in versions.items()})
     for profile in PROFILES.values():
         context.update(profile.template_context)
+    context.update(playwright_context(PROFILES["web"], enabled=True, versions=versions))
     return context
 
 

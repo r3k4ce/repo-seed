@@ -42,6 +42,41 @@ def test_check_clean_after_scaffold(
     assert captured.err == ""
 
 
+@pytest.mark.parametrize(
+    ("profile", "playwright", "detects_pin"),
+    [
+        ("web", False, False),
+        ("web", True, True),
+        ("game", True, True),
+        ("game", False, False),
+    ],
+)
+def test_check_playwright_clean_and_pin_scoping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    playwright: bool,
+    detects_pin: bool,
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile, playwright=playwright))
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    updated = dict(bundled_versions())
+    updated["NPM_PLAYWRIGHT_TEST"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    expected_code = 1 if detects_pin else 0
+    assert main(["check", str(project)]) == expected_code
+    out = capsys.readouterr().out
+    if detects_pin:
+        assert "NPM_PLAYWRIGHT_TEST" in out
+    else:
+        assert out == "No drift detected.\n"
+
+
 def test_check_clean_with_custom_options_and_cwd_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

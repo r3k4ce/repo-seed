@@ -8,8 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "typecheck": "tsc --noEmit",
-    "test:e2e": "playwright test",
+    "typecheck": "tsc --noEmit",__PACKAGE_PLAYWRIGHT_SCRIPT__
     "preview": "vite preview"
   },
   "engines": {
@@ -19,8 +18,7 @@
     "phaser": "__PIN_NPM_PHASER__"
   },
   "devDependencies": {
-    "@eslint/js": "__PIN_NPM_ESLINT_JS__",
-    "@playwright/test": "__PIN_NPM_PLAYWRIGHT_TEST__",
+    "@eslint/js": "__PIN_NPM_ESLINT_JS__",__PACKAGE_PLAYWRIGHT_DEP__
     "eslint": "__PIN_NPM_ESLINT__",
     "globals": "__PIN_NPM_GLOBALS__",
     "typescript": "__PIN_NPM_TYPESCRIPT__",
