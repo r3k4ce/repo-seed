@@ -1,0 +1,254 @@
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import reposeed.check
+from reposeed.cli import Options, main
+from reposeed.create import create
+from reposeed.metadata import METADATA_FILE
+from reposeed.profiles import PROFILES
+from reposeed.versions import bundled_versions
+from tests.fakes import FakeRunner, tree
+
+BASE = Options(
+    name="demo-app",
+    python="3.12",
+    type_mode="standard",
+    profile="base",
+    no_git=False,
+    no_install_hooks=False,
+    no_github_actions=False,
+)
+
+
+def _scaffold(tmp_path: Path, options: Options = BASE) -> Path:
+    project = tmp_path / "project"
+    project.mkdir(parents=True)
+    create(options, FakeRunner(project), project, tmp_path / "home")
+    return project
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+def test_check_clean_after_scaffold(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], profile: str
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "No drift detected.\n"
+    assert captured.err == ""
+
+
+def test_check_clean_with_custom_options_and_cwd_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = Options(
+        name="My Custom App",
+        python="3.13",
+        type_mode="strict",
+        profile="base",
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+    )
+    project = _scaffold(tmp_path, options)
+    capsys.readouterr()
+    monkeypatch.chdir(project)
+
+    assert main(["check"]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_check_detects_modified_and_missing_write_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# modified\n", encoding="utf-8")
+    (project / ".editorconfig").unlink()
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 1
+    out = capsys.readouterr().out
+    assert "Drift detected" in out
+    assert "scripts/check.py (modified)" in out
+    assert ".editorconfig (missing)" in out
+
+
+def test_check_handles_append_files_safely(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+
+    # User additions outside the appended block must NOT trigger drift.
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + "\n[tool.custom]\nflag = true\n",
+        encoding="utf-8",
+    )
+    gitignore = project / ".gitignore"
+    gitignore.write_text(
+        gitignore.read_text(encoding="utf-8") + "custom-local.log\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    # Modifying the appended block itself MUST trigger drift.
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+    assert main(["check", str(project)]) == 1
+    out = capsys.readouterr().out
+    assert "pyproject.toml (append block missing or modified)" in out
+
+
+def test_check_detects_bundled_pin_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    updated = dict(bundled_versions())
+    old_ruff = updated["PY_RUFF"]
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 1
+    out = capsys.readouterr().out
+    assert "Outdated pins:" in out
+    assert f"PY_RUFF: {old_ruff} -> 9.9.9" in out
+
+
+def test_check_ignores_unrelated_profile_pin_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, BASE)
+    updated = dict(bundled_versions())
+    updated["NPM_PHASER"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_check_normalizes_crlf_line_endings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    ci = project / ".github/workflows/ci.yml"
+    ci.write_bytes(ci.read_bytes().replace(b"\n", b"\r\n"))
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_missing_or_invalid_metadata_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    assert main([subcommand, str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Missing .reposeed.json" in captured.err
+
+    (tmp_path / METADATA_FILE).write_text("{broken", encoding="utf-8")
+    assert main([subcommand, str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Invalid JSON" in captured.err
+
+
+def test_diff_clean_outputs_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    assert main(["diff", str(project)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_diff_outputs_unified_diff_and_pin_table_without_mutating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    ci = project / ".github/workflows/ci.yml"
+    ci.write_text(
+        ci.read_text(encoding="utf-8").replace("name: ci", "name: custom-ci"), encoding="utf-8"
+    )
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+
+    updated = dict(bundled_versions())
+    old_ruff = updated["PY_RUFF"]
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    capsys.readouterr()
+
+    before = tree(project)
+    assert main(["diff", str(project)]) == 0
+    after = tree(project)
+
+    # Strictly read-only.
+    assert after == before
+
+    out = capsys.readouterr().out
+    assert "Pin changes:" in out
+    assert "PY_RUFF" in out
+    assert old_ruff in out
+    assert "9.9.9" in out
+    assert "--- a/.github/workflows/ci.yml" in out
+    assert "+++ b/.github/workflows/ci.yml" in out
+    assert "-name: custom-ci" in out
+    assert "+name: ci" in out
+    assert "# pyproject.toml (append): expected template block not found in target file" in out
+    # Append file must not produce a full-file diff deleting [project].
+    assert "-[project]" not in out
+
+
+def test_only_filter_ignores_customized_starter_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / "README.md").write_text("# My customized README\n", encoding="utf-8")
+    capsys.readouterr()
+
+    # Without --only, README.md drift is reported.
+    assert main(["check", str(project)]) == 1
+    assert "README.md (modified)" in capsys.readouterr().out
+
+    # With --only focusing on CI / scripts, README.md is ignored.
+    assert main(["check", str(project), "--only", ".github/workflows/ci.yml"]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    # Modifying a filtered file triggers drift only for that file.
+    (project / "scripts/check.py").write_text("# changed\n", encoding="utf-8")
+    assert main(["check", str(project), "--only", "scripts/"]) == 1
+    out = capsys.readouterr().out
+    assert "scripts/check.py (modified)" in out
+    assert "README.md" not in out
+
+    # Diff with --only (including Windows-style separator and glob) shows only matched files.
+    assert main(["diff", str(project), "--only", r"scripts\*.py"]) == 0
+    diff_out = capsys.readouterr().out
+    assert "--- a/scripts/check.py" in diff_out
+    assert "README.md" not in diff_out
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_subcommand_help(capsys: pytest.CaptureFixture[str], subcommand: str) -> None:
+    with pytest.raises(SystemExit) as info:
+        main([subcommand, "-h"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert f"reposeed {subcommand}" in out
+    assert "--only" in out

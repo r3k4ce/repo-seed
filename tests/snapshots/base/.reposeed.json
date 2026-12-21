@@ -1,0 +1,22 @@
+{
+  "options": {
+    "name": "demo-app",
+    "no_git": false,
+    "no_github_actions": false,
+    "no_install_hooks": false,
+    "python": "3.12",
+    "type_mode": "strict"
+  },
+  "profile": "base",
+  "reposeed_version": "0.2.0",
+  "schema_version": 1,
+  "versions": {
+    "PY_PRE_COMMIT": "4.6.2",
+    "PY_PYRIGHT": "1.1.414",
+    "PY_PYTEST": "9.1.1",
+    "PY_PYTEST_COV": "7.1.0",
+    "PY_PYTHON_DOTENV": "1.2.3",
+    "PY_RUFF": "0.16.9",
+    "UV_MIN": "0.5.0"
+  }
+}

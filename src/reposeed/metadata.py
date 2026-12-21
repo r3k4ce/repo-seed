@@ -1,0 +1,206 @@
+"""Scaffold metadata persisted in ``.reposeed.json``."""
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+from reposeed import __version__
+from reposeed.cli import TYPE_MODES, Options
+from reposeed.profiles import PROFILES, Profile
+from reposeed.render import read_template, write_file
+from reposeed.versions import VersionsError
+
+METADATA_FILE = ".reposeed.json"
+SCHEMA_VERSION = 1
+
+_PIN_TOKEN = re.compile(r"__PIN_([A-Z][A-Z0-9_]*)__")
+
+
+class MetadataError(ValueError):
+    """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
+
+
+@dataclass(frozen=True)
+class Metadata:
+    """Parsed contents of a repository's ``.reposeed.json`` file."""
+
+    schema_version: int
+    reposeed_version: str
+    profile: str
+    options: Options
+    versions: dict[str, str]
+
+
+def profile_versions(
+    profile: Profile, options: Options, versions: Mapping[str, str]
+) -> dict[str, str]:
+    """Return the subset of ``versions.env`` pins applied to ``profile``."""
+    keys: set[str] = {"UV_MIN"}
+    if profile.needs_node:
+        keys.add("NODE_MIN")
+    for add in profile.uv_adds:
+        keys.update(add.pins)
+    for spec in profile.files:
+        if spec.when == "github_actions" and options.no_github_actions:
+            continue
+        for text in (read_template(spec.template), spec.dest):
+            keys.update(_PIN_TOKEN.findall(text))
+
+    applied: dict[str, str] = {}
+    for key in sorted(keys):
+        if key not in versions:
+            raise VersionsError(f"versions.env is missing {key}.")
+        applied[key] = versions[key]
+    return applied
+
+
+def build_metadata(profile: Profile, options: Options, versions: Mapping[str, str]) -> Metadata:
+    """Construct the metadata object for a scaffolded repository."""
+    return Metadata(
+        schema_version=SCHEMA_VERSION,
+        reposeed_version=__version__,
+        profile=profile.name,
+        options=options,
+        versions=profile_versions(profile, options, versions),
+    )
+
+
+def format_metadata(metadata: Metadata) -> str:
+    """Serialize ``metadata`` deterministically with sorted keys and 2-space indent."""
+    payload: dict[str, object] = {
+        "schema_version": metadata.schema_version,
+        "reposeed_version": metadata.reposeed_version,
+        "profile": metadata.profile,
+        "options": {
+            "name": metadata.options.name,
+            "python": metadata.options.python,
+            "type_mode": metadata.options.type_mode,
+            "no_git": metadata.options.no_git,
+            "no_install_hooks": metadata.options.no_install_hooks,
+            "no_github_actions": metadata.options.no_github_actions,
+        },
+        "versions": dict(sorted(metadata.versions.items())),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def write_metadata(
+    root: Path, profile: Profile, options: Options, versions: Mapping[str, str]
+) -> None:
+    """Write ``.reposeed.json`` at ``root`` using normalized UTF-8 LF output."""
+    metadata = build_metadata(profile, options, versions)
+    write_file(root / METADATA_FILE, format_metadata(metadata))
+
+
+def _require_str(mapping: Mapping[str, object], key: str, *, non_empty: bool = True) -> str:
+    value = mapping.get(key)
+    if not isinstance(value, str) or (non_empty and not value.strip()):
+        raise MetadataError(f"{METADATA_FILE}: '{key}' must be a non-empty string.")
+    return value
+
+
+def _require_bool(mapping: Mapping[str, object], key: str) -> bool:
+    value = mapping.get(key)
+    if not isinstance(value, bool):
+        raise MetadataError(f"{METADATA_FILE}: '{key}' must be a boolean.")
+    return value
+
+
+def _require_mapping(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise MetadataError(f"{METADATA_FILE}: {label} must be a JSON object.")
+    raw = cast(dict[object, object], value)
+    result: dict[str, object] = {}
+    for key, item in raw.items():
+        if not isinstance(key, str):
+            raise MetadataError(f"{METADATA_FILE}: {label} keys must be strings.")
+        result[key] = item
+    return result
+
+
+def _read_metadata_dict(root: Path) -> dict[str, object]:
+    if not root.exists():
+        raise MetadataError(f"Directory does not exist: {root}")
+    if not root.is_dir():
+        raise MetadataError(f"Not a directory: {root}")
+
+    path = root / METADATA_FILE
+    if not path.is_file():
+        raise MetadataError(
+            f"Missing {METADATA_FILE} in {root}. "
+            "Run this command inside a RepoSeed-generated repository."
+        )
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise MetadataError(f"Could not read {METADATA_FILE}: {error}") from error
+
+    try:
+        parsed: object = json.loads(raw_text)
+    except json.JSONDecodeError as error:
+        raise MetadataError(f"Invalid JSON in {METADATA_FILE}: {error.msg}") from error
+
+    return _require_mapping(parsed, "root")
+
+
+def _parse_versions(raw: object) -> dict[str, str]:
+    raw_versions = _require_mapping(raw, "'versions'")
+    versions: dict[str, str] = {}
+    for key, value in raw_versions.items():
+        if not isinstance(value, str) or not value:
+            raise MetadataError(f"{METADATA_FILE}: versions['{key}'] must be a non-empty string.")
+        versions[key] = value
+    return versions
+
+
+def load_metadata(root: Path) -> Metadata:
+    """Read and validate ``.reposeed.json`` inside ``root``."""
+    data = _read_metadata_dict(root)
+
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise MetadataError(f"{METADATA_FILE}: 'schema_version' must be an integer.")
+    if schema_version != SCHEMA_VERSION:
+        raise MetadataError(
+            f"{METADATA_FILE}: unsupported schema_version {schema_version} "
+            f"(expected {SCHEMA_VERSION})."
+        )
+
+    reposeed_version = _require_str(data, "reposeed_version")
+    profile_name = _require_str(data, "profile")
+    if profile_name not in PROFILES:
+        known = ", ".join(PROFILES)
+        raise MetadataError(
+            f"{METADATA_FILE}: unknown profile '{profile_name}' (expected one of: {known})."
+        )
+
+    raw_options = _require_mapping(data.get("options"), "'options'")
+    type_mode = _require_str(raw_options, "type_mode")
+    if type_mode not in TYPE_MODES:
+        known_modes = ", ".join(TYPE_MODES)
+        raise MetadataError(
+            f"{METADATA_FILE}: invalid options.type_mode '{type_mode}' "
+            f"(expected one of: {known_modes})."
+        )
+
+    options = Options(
+        name=_require_str(raw_options, "name"),
+        python=_require_str(raw_options, "python"),
+        type_mode=type_mode,
+        profile=profile_name,
+        no_git=_require_bool(raw_options, "no_git"),
+        no_install_hooks=_require_bool(raw_options, "no_install_hooks"),
+        no_github_actions=_require_bool(raw_options, "no_github_actions"),
+    )
+
+    return Metadata(
+        schema_version=schema_version,
+        reposeed_version=reposeed_version,
+        profile=profile_name,
+        options=options,
+        versions=_parse_versions(data.get("versions")),
+    )

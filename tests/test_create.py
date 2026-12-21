@@ -128,6 +128,7 @@ def test_base_files(tmp_path: Path) -> None:
         ".gitignore",
         ".pre-commit-config.yaml",
         ".python-version",
+        ".reposeed.json",
         "README.md",
         "pyproject.toml",
         "scripts/check.py",
@@ -495,6 +496,7 @@ def test_web_files(tmp_path: Path) -> None:
         ".github/workflows/ci.yml",
         ".gitignore",
         ".pre-commit-config.yaml",
+        ".reposeed.json",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
@@ -638,6 +640,7 @@ def test_game_files(tmp_path: Path) -> None:
         ".github/workflows/ci.yml",
         ".gitignore",
         ".pre-commit-config.yaml",
+        ".reposeed.json",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
@@ -764,12 +767,20 @@ def test_desktop_files(tmp_path: Path) -> None:
             "\n"
             "      - name: Sync dependencies\n",
         ),
+        ".reposeed.json": base[".reposeed.json"]
+        .replace('"profile": "base",', '"profile": "desktop",')
+        .replace(
+            f'    "PY_PYRIGHT": "{VERSIONS["PY_PYRIGHT"]}",\n',
+            f'    "PY_PYRIGHT": "{VERSIONS["PY_PYRIGHT"]}",\n'
+            f'    "PY_PYSIDE6": "{VERSIONS["PY_PYSIDE6"]}",\n',
+        ),
     }
     for path in (
         "README.md",
         "src/demo_app/__main__.py",
         ".gitattributes",
         ".github/workflows/ci.yml",
+        ".reposeed.json",
     ):
         assert expected[path] != base[path], path
     assert {path: desktop[path] for path in base} == expected

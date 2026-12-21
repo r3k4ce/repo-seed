@@ -40,7 +40,8 @@ def render(text: str, context: Mapping[str, str], *, source: str) -> str:
     return rendered
 
 
-def _lf(text: str) -> str:
+def normalize_lf(text: str) -> str:
+    """Normalize CRLF and CR line endings to LF."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -51,7 +52,7 @@ def _store(path: Path, text: str) -> None:
 
 def write_file(path: Path, text: str) -> None:
     """Write ``text`` as UTF-8 with LF endings and exactly one trailing newline."""
-    _store(path, _lf(text))
+    _store(path, normalize_lf(text))
 
 
 def append_file(path: Path, text: str) -> None:
@@ -59,12 +60,12 @@ def append_file(path: Path, text: str) -> None:
 
     This matches what the old Bash scaffolder's ``add_text_file`` wrote.
     """
-    addition = _lf(text).lstrip("\n")
+    addition = normalize_lf(text).lstrip("\n")
     if not path.is_file():
         write_file(path, addition)
         return
     # Bash `$(<file)` drops every trailing newline of the existing content.
-    existing = _lf(path.read_bytes().decode("utf-8")).rstrip("\n")
+    existing = normalize_lf(path.read_bytes().decode("utf-8")).rstrip("\n")
     if not existing.strip(_SPACE):
         _store(path, addition)
         return

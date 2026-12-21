@@ -63,7 +63,12 @@ def _parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Seed a clean, checked, agent-ready repo into a target directory.",
-        epilog=_help_epilog(),
+        epilog=(
+            f"{_help_epilog()}\n\n"
+            "subcommands:\n"
+            "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
+            "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project."
+        ),
     )
     parser.add_argument(
         "target",
@@ -261,23 +266,60 @@ def _report_scaffold_error(failure: "ScaffoldError") -> int:
     return code
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    try:
-        # Path.cwd() fails when the working folder was deleted; nothing is written yet.
-        namespace = _parser().parse_args(argv)
-        cwd, home = Path.cwd(), Path.home()
-        options = _options_from_namespace(namespace, cwd)
-        if _should_prompt(namespace) and _is_interactive():
-            prompted = prompt_options(options, TYPE_MODES)
-            if prompted is None:
-                print("Aborted.")
-                return 130
-            options = prompted
-    except (KeyboardInterrupt, EOFError):
-        return 130
-    except OSError as error:
-        return _fail(1, error)
+def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"reposeed {command}",
+        allow_abbrev=False,
+        description=description,
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=Path("."),
+        type=Path,
+        help="Project directory to inspect. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Limit inspection to matching managed paths, directory prefixes, or globs (repeatable)."
+        ),
+    )
+    return parser
 
+
+def _run_inspect(command: str, args: Sequence[str]) -> int:
+    description = (
+        "Check a RepoSeed-generated project for pin and template drift."
+        if command == "check"
+        else "Show unified diffs and pin deltas for a RepoSeed-generated project."
+    )
+    try:
+        namespace = _inspect_parser(command, description).parse_args(args)
+        target: Path = namespace.path
+        only: list[str] = namespace.only
+    except KeyboardInterrupt:
+        return 130
+
+    from reposeed.check import run_check, run_diff
+    from reposeed.metadata import MetadataError
+
+    try:
+        if command == "check":
+            return run_check(target, only=only)
+        return run_diff(target, only=only)
+    except MetadataError as error:
+        return _fail(2, error)
+    except (VersionsError, TemplateError, OSError) as error:
+        return _fail(1, error)
+    except KeyboardInterrupt:
+        return 130
+
+
+def _run_create(options: Options, cwd: Path, home: Path) -> int:
     from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
     try:
@@ -293,3 +335,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as error:
         return _fail(1, error)
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] in ("check", "diff"):
+        return _run_inspect(raw_args[0], raw_args[1:])
+
+    try:
+        # Path.cwd() fails when the working folder was deleted; nothing is written yet.
+        namespace = _parser().parse_args(raw_args)
+        cwd, home = Path.cwd(), Path.home()
+        options = _options_from_namespace(namespace, cwd)
+        if _should_prompt(namespace) and _is_interactive():
+            prompted = prompt_options(options, TYPE_MODES)
+            if prompted is None:
+                print("Aborted.")
+                return 130
+            options = prompted
+    except (KeyboardInterrupt, EOFError):
+        return 130
+    except OSError as error:
+        return _fail(1, error)
+
+    return _run_create(options, cwd, home)

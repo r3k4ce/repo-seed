@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from reposeed.metadata import write_metadata
 from reposeed.naming import (
     DEFAULT_PROJECT_NAME,
     DEFAULT_RUFF_TARGET,
@@ -136,6 +137,15 @@ def _resolve_root(options: "Options", cwd: Path) -> Path:
     if options.target is None:
         return cwd
     return options.target if options.target.is_absolute() else cwd / options.target
+
+
+def build_context(
+    profile: Profile, options: "Options", versions: Mapping[str, str]
+) -> dict[str, str]:
+    project = project_name(options.name)
+    parsed_target = parse_ruff_target(options.python)
+    ruff_target = parsed_target or DEFAULT_RUFF_TARGET
+    return _context(profile, options, project, ruff_target, versions)
 
 
 def _context(
@@ -694,11 +704,13 @@ def _scaffold_files_and_deps(
             tracker,
             dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
         )
+        write_metadata(prepared.root, prepared.profile, options, prepared.versions)
         _sync_tracker(tracker)
         return
 
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
+    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
     _sync_tracker(tracker)
     _install_frontend(prepared.profile, runner, prepared.root)
     _sync_tracker(tracker)
