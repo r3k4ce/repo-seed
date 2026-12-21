@@ -68,7 +68,8 @@ def _parser() -> argparse.ArgumentParser:
             f"{_help_epilog()}\n\n"
             "subcommands:\n"
             "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
-            "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project."
+            "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project.\n"
+            "  reposeed update [PATH]  Apply template and pin updates to a generated project."
         ),
     )
     parser.add_argument(
@@ -337,6 +338,65 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         return 130
 
 
+def _update_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed update",
+        allow_abbrev=False,
+        description="Apply template and pin updates to a RepoSeed-generated project.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=Path("."),
+        type=Path,
+        metavar="PATH",
+        help="Project directory to update. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned file updates, conflicts, and pin changes without modifying disk.",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Limit updates to matching managed paths, directory prefixes, or globs (repeatable)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow updating a git repository with uncommitted changes.",
+    )
+    return parser
+
+
+def _run_update(args: Sequence[str]) -> int:
+    try:
+        namespace = _update_parser().parse_args(args)
+        target: Path = namespace.path
+        dry_run = bool(namespace.dry_run)
+        only: list[str] = namespace.only
+        allow_dirty = bool(namespace.allow_dirty)
+    except KeyboardInterrupt:
+        return 130
+
+    from reposeed.metadata import MetadataError
+    from reposeed.update import UpdateError, run_update
+
+    try:
+        return run_update(target, only=only, dry_run=dry_run, allow_dirty=allow_dirty)
+    except MetadataError as error:
+        return _fail(2, error)
+    except (UpdateError, VersionsError, TemplateError, OSError) as error:
+        return _fail(1, error)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _run_create(options: Options, cwd: Path, home: Path) -> int:
     from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
@@ -359,6 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] in ("check", "diff"):
         return _run_inspect(raw_args[0], raw_args[1:])
+    if raw_args and raw_args[0] == "update":
+        return _run_update(raw_args[1:])
 
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
