@@ -36,6 +36,7 @@ class Options:
     keep_on_error: bool = False
     force: bool = False
     name_from_cwd: bool = False
+    dry_run: bool = False
 
 
 def _help_epilog() -> str:
@@ -119,6 +120,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable interactive prompts and use default options.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned files and commands without modifying disk or running tools.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
@@ -149,6 +155,7 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
         keep_on_error=bool(namespace.keep_on_error),
         force=bool(namespace.force),
         name_from_cwd=name is None,
+        dry_run=bool(namespace.dry_run),
     )
 
 
@@ -167,6 +174,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.no_github_actions,
             namespace.keep_on_error,
             namespace.force,
+            namespace.dry_run,
         )
     )
 

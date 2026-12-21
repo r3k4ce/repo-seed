@@ -29,6 +29,7 @@ def test_parse_args_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         keep_on_error=False,
         force=False,
         name_from_cwd=True,
+        dry_run=False,
     )
 
 
@@ -76,11 +77,24 @@ def test_parse_args_all_options() -> None:
             "--no-github-actions",
             "--keep-on-error",
             "--force",
+            "--dry-run",
         ]
     )
     assert options == Options(
-        "demo", "3.13", "standard", "desktop", True, True, True, Path("my-app"), True, True
+        "demo",
+        "3.13",
+        "standard",
+        "desktop",
+        True,
+        True,
+        True,
+        Path("my-app"),
+        True,
+        True,
+        False,
+        True,
     )
+    assert Options("demo", "3.13", "standard", "desktop", True, True, True).dry_run is False
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))
@@ -121,6 +135,7 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--no-github-actions" in out
     assert "--keep-on-error" in out
     assert "--force" in out
+    assert "--dry-run" in out
     assert "--profile {base,desktop,web,game}" in out
     assert "Pyright type-checking strictness (from off to strict)." in out
     assert "profiles:" in out
