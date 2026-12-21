@@ -3,8 +3,36 @@ line-length = 100
 target-version = "__RUFF_TARGET__"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF"]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "SIM",
+    "C4",
+    "PT",
+    "RUF",
+    "BLE",
+    "S110",
+    "S112",
+    "C90",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PERF",
+    "RET",
+    "PIE",
+    "PGH003",
+    "PGH004",
+]
 ignore = []
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR0913"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -12,7 +40,7 @@ indent-style = "space"
 line-ending = "auto"
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "tests", "../scripts"]
 exclude = [
     ".venv",
     ".pytest_cache",

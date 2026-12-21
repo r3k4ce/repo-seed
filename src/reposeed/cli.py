@@ -5,14 +5,22 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from reposeed import __version__
 from reposeed.profiles import PROFILES
+from reposeed.prompt import prompt_options
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
 
+if TYPE_CHECKING:
+    from reposeed.create import ScaffoldError
+
 TYPE_MODES = ("off", "basic", "standard", "strict")
+DEFAULT_PYTHON = "3.12"
+DEFAULT_TYPE_MODE = "strict"
+DEFAULT_PROFILE = "base"
 
 
 @dataclass(frozen=True)
@@ -24,30 +32,62 @@ class Options:
     no_git: bool
     no_install_hooks: bool
     no_github_actions: bool
+    target: Path | None = None
+    keep_on_error: bool = False
+    force: bool = False
+    name_from_cwd: bool = False
     dry_run: bool = False
+
+
+def _help_epilog() -> str:
+    width = max(len(name) for name in PROFILES)
+    profiles = "\n".join(
+        f"  {profile.name:<{width}}  {profile.summary}" for profile in PROFILES.values()
+    )
+    examples = "\n".join(
+        (
+            "  reposeed",
+            "  reposeed --name my-app",
+            "  reposeed --profile desktop",
+            "  reposeed --profile web",
+            "  reposeed --profile game --python 3.13 --type-mode standard",
+            "  reposeed --no-git --no-install-hooks --no-github-actions",
+        )
+    )
+    return f"profiles:\n{profiles}\n\nexamples:\n{examples}"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reposeed",
         allow_abbrev=False,
-        description="Seed a clean, checked, agent-ready repo from the current directory.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Seed a clean, checked, agent-ready repo into a target directory.",
+        epilog=_help_epilog(),
     )
-    parser.add_argument("--name", help="Project name. Defaults to the current directory name.")
     parser.add_argument(
-        "--python", default="3.12", help="Python version for uv init. Defaults to 3.12."
+        "target",
+        nargs="?",
+        default=None,
+        help="Target project directory. Defaults to the current directory.",
+    )
+    parser.add_argument("--name", help="Project name. Defaults to the target directory name.")
+    parser.add_argument(
+        "--python",
+        default=None,
+        help=f"Python version for uv init. Defaults to {DEFAULT_PYTHON}.",
     )
     parser.add_argument(
         "--type-mode",
         choices=TYPE_MODES,
-        default="standard",
-        help="Pyright mode. Defaults to standard.",
+        default=None,
+        help="Pyright type-checking strictness (from off to strict). Defaults to strict.",
     )
     parser.add_argument(
         "--profile",
         choices=tuple(PROFILES),
-        default="base",
-        help="Scaffold profile. Defaults to base.",
+        default=None,
+        help="Scaffold profile (see profiles below). Defaults to base.",
     )
     parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
     parser.add_argument(
@@ -61,6 +101,26 @@ def _parser() -> argparse.ArgumentParser:
         help="Skip GitHub Actions workflow generation.",
     )
     parser.add_argument(
+        "--keep-on-error",
+        action="store_true",
+        help="Keep partial files if scaffolding fails.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Clean up leftover scaffold files and overwrite existing project paths.",
+    )
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Use default options without interactive prompts.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive prompts and use default options.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview planned files and commands without modifying disk or running tools.",
@@ -69,53 +129,167 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_args(argv: Sequence[str] | None = None) -> Options:
-    namespace = _parser().parse_args(argv)
+def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options:
     name: str | None = namespace.name
+    raw_target: str | None = namespace.target
+    target = Path(raw_target) if raw_target is not None else None
+    if name is not None:
+        resolved_name = name
+    elif target is not None:
+        resolved_target = target if target.is_absolute() else cwd / target
+        resolved_name = resolved_target.resolve().name
+    else:
+        resolved_name = cwd.name
+    python: str | None = namespace.python
+    type_mode: str | None = namespace.type_mode
+    profile: str | None = namespace.profile
     return Options(
-        name=name if name is not None else Path.cwd().name,
-        python=namespace.python,
-        type_mode=namespace.type_mode,
-        profile=namespace.profile,
-        no_git=namespace.no_git,
-        no_install_hooks=namespace.no_install_hooks,
-        no_github_actions=namespace.no_github_actions,
-        dry_run=namespace.dry_run,
+        name=resolved_name,
+        python=python if python is not None else DEFAULT_PYTHON,
+        type_mode=type_mode if type_mode is not None else DEFAULT_TYPE_MODE,
+        profile=profile if profile is not None else DEFAULT_PROFILE,
+        no_git=bool(namespace.no_git),
+        no_install_hooks=bool(namespace.no_install_hooks),
+        no_github_actions=bool(namespace.no_github_actions),
+        target=target,
+        keep_on_error=bool(namespace.keep_on_error),
+        force=bool(namespace.force),
+        name_from_cwd=name is None,
+        dry_run=bool(namespace.dry_run),
     )
 
 
-INCOMPLETE = "The project folder is incomplete; delete it and run reposeed again."
+def _should_prompt(namespace: argparse.Namespace) -> bool:
+    if namespace.defaults or namespace.no_input:
+        return False
+    return not any(
+        (
+            namespace.target is not None,
+            namespace.name is not None,
+            namespace.python is not None,
+            namespace.type_mode is not None,
+            namespace.profile is not None,
+            namespace.no_git,
+            namespace.no_install_hooks,
+            namespace.no_github_actions,
+            namespace.keep_on_error,
+            namespace.force,
+            namespace.dry_run,
+        )
+    )
 
 
-def _fail(code: int, error: BaseException | None = None, *, incomplete: bool = False) -> int:
-    """Print ``error: <error>`` and, once files may exist, the incomplete-folder hint."""
+def _is_interactive() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def parse_args(argv: Sequence[str] | None = None) -> Options:
+    namespace = _parser().parse_args(argv)
+    return _options_from_namespace(namespace, Path.cwd())
+
+
+def _write_stderr(text: str) -> None:
+    """Write ``text`` to ``sys.stderr``, replacing characters unencodable by legacy consoles."""
+    try:
+        sys.stderr.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stderr.encoding or "utf-8"
+        safe = text.encode(encoding, errors="replace").decode(encoding)
+        sys.stderr.write(safe)
+    sys.stderr.flush()
+
+
+def _print_command_tail(error: CommandError) -> None:
+    for line in error.output_tail:
+        _write_stderr(f"  {line}\n")
+
+
+def _fail(code: int, error: BaseException | None = None) -> int:
+    """Print ``error: <error>`` to stderr and return ``code``."""
     if error is not None:
         print(f"error: {error}", file=sys.stderr)
-    if incomplete:
-        print(INCOMPLETE, file=sys.stderr)
+        if isinstance(error, CommandError) and error.output_tail:
+            _print_command_tail(error)
+    return code
+
+
+def _recovery_message(
+    target: Path,
+    *,
+    created_root: bool,
+    cleanup_status: str,
+    cleanup_error: OSError | None,
+) -> str:
+    if cleanup_status == "cleaned":
+        if created_root:
+            return f"Cleaned up partial project directory: {target}"
+        return f"Cleaned up partial files in: {target}"
+    if cleanup_status == "kept":
+        return f"Partial files remain at {target} (--keep-on-error was set)."
+    if created_root:
+        return (
+            f"Partial files remain at {target} (cleanup failed: {cleanup_error}). "
+            f"Remove {target} before retrying."
+        )
+    return (
+        f"Partial files remain in {target} (cleanup failed: {cleanup_error}). "
+        f"Remove the created files inside {target} or run reposeed --force before retrying."
+    )
+
+
+def _report_scaffold_error(failure: "ScaffoldError") -> int:
+    cause = failure.cause
+    if isinstance(cause, CommandError):
+        code = cause.code
+    elif isinstance(cause, KeyboardInterrupt):
+        code = 130
+    else:
+        code = 1
+    if not isinstance(cause, KeyboardInterrupt):
+        print(f"error: {cause}", file=sys.stderr)
+        if isinstance(cause, CommandError) and cause.output_tail:
+            _print_command_tail(cause)
+    print(
+        _recovery_message(
+            failure.target,
+            created_root=failure.created_root,
+            cleanup_status=failure.cleanup_status,
+            cleanup_error=failure.cleanup_error,
+        ),
+        file=sys.stderr,
+    )
     return code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
-        options = parse_args(argv)
+        namespace = _parser().parse_args(argv)
         cwd, home = Path.cwd(), Path.home()
-    except KeyboardInterrupt:
+        options = _options_from_namespace(namespace, cwd)
+        if _should_prompt(namespace) and _is_interactive():
+            prompted = prompt_options(options, TYPE_MODES)
+            if prompted is None:
+                print("Aborted.")
+                return 130
+            options = prompted
+    except (KeyboardInterrupt, EOFError):
         return 130
     except OSError as error:
         return _fail(1, error)
 
-    from reposeed.create import create  # imported late so tests can replace it
+    from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
     try:
         create(options, SubprocessRunner(), cwd, home)
+    except ScaffoldError as failure:
+        return _report_scaffold_error(failure)
     except (SetupError, VersionsError, TemplateError) as error:
         return _fail(1, error)
     except CommandError as error:
-        return _fail(error.code, error, incomplete=True)
+        return _fail(error.code, error)
     except KeyboardInterrupt:
-        return _fail(130, incomplete=True)
+        return 130
     except OSError as error:
-        return _fail(1, error, incomplete=True)
+        return _fail(1, error)
     return 0

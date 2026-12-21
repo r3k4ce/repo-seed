@@ -1,21 +1,29 @@
+import json
+import os
+import stat
+import threading
+import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import reposeed.create
+import reposeed.rollback
 from reposeed.cli import Options, main
-from reposeed.create import create
+from reposeed.create import ScaffoldError, create
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import TemplateError, read_template
-from reposeed.tools import SetupError
+from reposeed.rollback import MARKER_NAME, RollbackTracker
+from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
 from tests.fakes import FakeRunner, tree
 
 BASE = Options(
     name="demo-app",
     python="3.12",
-    type_mode="standard",
+    type_mode="strict",
     profile="base",
     no_git=False,
     no_install_hooks=False,
@@ -30,14 +38,17 @@ def pin(key: str) -> str:
     return f"{PIN_PACKAGES[key]}=={VERSIONS[key]}"
 
 
-DEV_ADD = (
-    f"uv add --dev {pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
-    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')} | ."
+DEV_PINS_ARGS = (
+    f"{pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
+    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')}"
 )
+DEV_ADD = f"uv add --frozen --dev {DEV_PINS_ARGS} | ."
+WEB_DEV_ADD = f"uv add --dev {DEV_PINS_ARGS} | backend"
 RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} | ."
 WEB_RUNTIME_ADD = (
-    f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
+    f"uv add --frozen {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
 )
+HOOKS_INSTALL = "uv run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
 NO_HOOKS = "Warning: No .git directory found. Skipping hook installation.\n"
 
 
@@ -60,8 +71,7 @@ def test_base_calls(tmp_path: Path) -> None:
         "uv init --package --no-workspace --name demo-app --python 3.12 | .",
         DEV_ADD,
         RUNTIME_ADD,
-        "uv run pre-commit install | .",
-        "uv run pre-commit install --hook-type pre-push | .",
+        HOOKS_INSTALL,
     ]
 
 
@@ -70,7 +80,7 @@ def test_base_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating Python project: demo-app "
-        "(demo_app, Python 3.12, pyright standard, profile base)\n"
+        "(demo_app, Python 3.12, pyright strict, profile base)\n"
         "Adding dev tooling...\n"
         "Adding runtime dependencies...\n"
         "Installing pre-commit and pre-push hooks...\n"
@@ -91,7 +101,7 @@ def test_base_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     ]
     assert not (project / ".git").exists()
     captured = capsys.readouterr()
-    assert captured.err == NO_HOOKS
+    assert captured.err == ""
     assert "Installing" not in captured.out
     assert captured.out.endswith("Done. Next: uv run scripts/check.py\n")
 
@@ -104,7 +114,7 @@ def test_base_no_install_hooks(tmp_path: Path, capsys: pytest.CaptureFixture[str
 
 def test_base_files(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    _create(replace(BASE, python="3.13", type_mode="strict"), project)
+    _create(replace(BASE, python="3.13", type_mode="standard"), project)
     files = sorted(
         path.relative_to(project).as_posix()
         for path in project.rglob("*")
@@ -121,8 +131,10 @@ def test_base_files(tmp_path: Path) -> None:
         "README.md",
         "pyproject.toml",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
         "src/demo_app/__init__.py",
+        "src/demo_app/__main__.py",
         "tests/test_smoke.py",
     ]
     pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
@@ -130,7 +142,7 @@ def test_base_files(tmp_path: Path) -> None:
     assert "dependencies = []\n" in pyproject
     assert 'build-backend = "uv_build"\n[tool.ruff]\n' in pyproject
     assert 'target-version = "py313"' in pyproject
-    assert 'typeCheckingMode = "strict"' in pyproject
+    assert 'typeCheckingMode = "standard"' in pyproject
     assert 'pythonVersion = "3.13"' in pyproject
     gitignore = (project / ".gitignore").read_text(encoding="utf-8")
     assert gitignore.startswith("# Python-generated files\n")
@@ -150,6 +162,69 @@ def test_base_files(tmp_path: Path) -> None:
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/base/check.py"
     )
+    assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
+        "scripts/base/dev.py"
+    ).replace("__PACKAGE_NAME__", "demo_app")
+    assert "from demo_app import project_name\n" in (
+        project / "src/demo_app/__main__.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_base_default_type_mode_is_strict(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(BASE, project)
+    pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'typeCheckingMode = "strict"' in pyproject
+
+
+def test_ruff_rules_are_tightened(tmp_path: Path) -> None:
+    for profile, toml_rel in (
+        ("base", "pyproject.toml"),
+        ("desktop", "pyproject.toml"),
+        ("web", "backend/pyproject.toml"),
+        ("game", "backend/pyproject.toml"),
+    ):
+        project = _project(tmp_path / profile)
+        _create(replace(BASE, profile=profile), project)
+        pyproject = (project / toml_rel).read_text(encoding="utf-8")
+        for rule in (
+            '"BLE"',
+            '"S110"',
+            '"S112"',
+            '"C90"',
+            '"PLR0912"',
+            '"PLR0913"',
+            '"PLR0915"',
+            '"PERF"',
+            '"RET"',
+            '"PIE"',
+            '"PGH003"',
+            '"PGH004"',
+        ):
+            assert rule in pyproject, (profile, rule)
+        assert '"PLR"' not in pyproject
+        assert '"PLR2004"' not in pyproject
+        assert "[tool.ruff.lint.mccabe]\nmax-complexity = 10" in pyproject
+        assert '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["PLR0913"]' in pyproject
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+def test_frontend_configs_are_tightened(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    tsconfig = json.loads((project / "frontend/tsconfig.app.json").read_text(encoding="utf-8"))
+    compiler = tsconfig["compilerOptions"]
+    assert compiler["noUncheckedIndexedAccess"] is True
+    assert compiler["noImplicitReturns"] is True
+
+    eslint = (project / "frontend/eslint.config.js").read_text(encoding="utf-8")
+    assert '"complexity": ["error", 10]' in eslint
+    assert '"no-empty": ["error", { "allowEmptyCatch": false }]' in eslint
+    assert '"@typescript-eslint/no-explicit-any": "error"' in eslint
+    assert '"@typescript-eslint/ban-ts-comment":' in eslint
+    assert '"ts-ignore": true' in eslint
+    assert '"ts-nocheck": true' in eslint
+    assert '"ts-expect-error": "allow-with-description"' in eslint
 
 
 def test_base_no_github_actions(tmp_path: Path) -> None:
@@ -172,14 +247,14 @@ def test_refuses_home(tmp_path: Path) -> None:
 
 def test_refuses_existing_pyproject(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    (project / "pyproject.toml").write_text("", encoding="utf-8")
+    (project / "pyproject.toml").write_text("existing", encoding="utf-8")
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(BASE, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        "pyproject.toml already exists. Run this only in a fresh project directory."
-    )
+    assert "Target directory is not empty (pyproject.toml)." in str(info.value)
+    assert "reposeed my-app" in str(info.value)
     assert runner.calls == []
+    assert (project / "pyproject.toml").read_text(encoding="utf-8") == "existing"
 
 
 @pytest.mark.parametrize(
@@ -242,6 +317,45 @@ def test_refuses_name_of_installed_package(
     assert runner.calls == []
 
 
+def test_refuses_explicit_name_without_alphanumerics(tmp_path: Path) -> None:
+    project_dir = _project(tmp_path)
+    runner = FakeRunner(project_dir)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, name="!!!"), runner, project_dir, tmp_path / "home")
+    assert str(info.value) == (
+        '"!!!" contains no ASCII letters or digits. Pass --name with a valid project name.'
+    )
+    assert runner.calls == []
+    assert list(project_dir.iterdir()) == []
+
+
+def test_warns_when_cwd_name_falls_back_to_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project_dir = _project(tmp_path)
+    _create(replace(BASE, name="!!!", name_from_cwd=True), project_dir)
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'Warning: Directory name "!!!" contains no ASCII letters or digits; '
+        'using default project name "python-project".\n'
+    )
+    assert "Creating Python project: python-project (python_project," in captured.out
+
+
+def test_warns_when_python_ruff_target_falls_back(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project_dir = _project(tmp_path)
+    _create(replace(BASE, python="latest"), project_dir)
+    captured = capsys.readouterr()
+    assert captured.err == (
+        'Warning: Could not parse a major.minor version from --python "latest"; '
+        'using default Ruff target "py312".\n'
+    )
+    pyproject = (project_dir / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'target-version = "py312"' in pyproject
+
+
 def test_missing_uv(tmp_path: Path) -> None:
     project = _project(tmp_path)
     runner = FakeRunner(project, missing=["uv"])
@@ -254,30 +368,83 @@ WEB = replace(BASE, profile="web")
 WEB_INIT = (
     "uv init --package --no-workspace --name demo-app-backend --python 3.12 --vcs none backend | ."
 )
-WEB_CALLS = [
+WEB_PRE_CALLS = [
     "uv --version | .",
     "node --version | .",
-    "git init | .",
     WEB_INIT,
-    WEB_RUNTIME_ADD,
-    DEV_ADD.replace("| .", "| backend"),
-    "npm install --no-audit --legacy-peer-deps | frontend",
-    "uv --project backend run pre-commit install --hook-type pre-push | .",
+    "git init | .",
 ]
+WEB_BACKEND_CALLS = [WEB_RUNTIME_ADD, WEB_DEV_ADD]
+NPM_INSTALL = "npm install --no-audit --legacy-peer-deps | frontend"
+WEB_HOOK_INSTALL = (
+    "uv --project backend run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
+)
+
+
+def _assert_split_calls(
+    calls: Sequence[str],
+    *,
+    pre: Sequence[str],
+    backend: Sequence[str],
+    frontend: Sequence[str],
+    post: Sequence[str] = (),
+) -> None:
+    assert list(calls[: len(pre)]) == list(pre)
+    end = len(calls) - len(post) if post else len(calls)
+    if post:
+        assert list(calls[end:]) == list(post)
+    middle = list(calls[len(pre) : end])
+    assert [call for call in middle if call.endswith(" | backend")] == list(backend)
+    assert [call for call in middle if call.endswith(" | frontend")] == list(frontend)
+    assert len(middle) == len(backend) + len(frontend)
 
 
 def test_web_calls(tmp_path: Path) -> None:
-    assert _create(WEB, _project(tmp_path)).calls == WEB_CALLS
+    _assert_split_calls(
+        _create(WEB, _project(tmp_path)).calls,
+        pre=WEB_PRE_CALLS,
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL],
+        post=[WEB_HOOK_INSTALL],
+    )
+
+
+def _assert_split_stdout(
+    output: str,
+    *,
+    header: str,
+    backend_banners: Sequence[str],
+    frontend_banners: Sequence[str],
+    footer: Sequence[str],
+) -> None:
+    lines = output.splitlines()
+    assert lines[0] == header
+    assert lines[-len(footer) :] == list(footer)
+    middle = lines[1 : -len(footer)]
+    assert [line for line in middle if line in backend_banners] == list(backend_banners)
+    assert [line for line in middle if line in frontend_banners] == list(frontend_banners)
+    assert len(middle) == len(backend_banners) + len(frontend_banners)
 
 
 def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _create(WEB, _project(tmp_path))
     captured = capsys.readouterr()
-    assert captured.out == (
-        "Creating web project: demo-app (FastAPI backend, React TypeScript frontend)\n"
-        "Installing pre-push hook...\n"
-        "\n"
-        "Done. Next: uv run scripts/check.py\n"
+    _assert_split_stdout(
+        captured.out,
+        header="Creating web project: demo-app (FastAPI backend, React TypeScript frontend)",
+        backend_banners=[
+            "Adding backend runtime dependencies...",
+            "Adding backend dev tooling...",
+        ],
+        frontend_banners=["Installing frontend dependencies..."],
+        footer=[
+            "Installing pre-commit and pre-push hooks...",
+            "",
+            "Done. Next:",
+            "  uv run scripts/check.py",
+            "  uv --directory backend run uvicorn demo_app_backend.main:app --reload",
+            "  npm --prefix frontend run dev",
+        ],
     )
     assert captured.err == ""
 
@@ -285,16 +452,14 @@ def test_web_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 def test_web_no_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     project = _project(tmp_path)
     runner = _create(replace(WEB, no_git=True), project)
-    assert runner.calls == [
-        "uv --version | .",
-        "node --version | .",
-        WEB_INIT,
-        WEB_RUNTIME_ADD,
-        DEV_ADD.replace("| .", "| backend"),
-        "npm install --no-audit --legacy-peer-deps | frontend",
-    ]
+    _assert_split_calls(
+        runner.calls,
+        pre=["uv --version | .", "node --version | .", WEB_INIT],
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL],
+    )
     assert not (project / ".git").exists()
-    assert capsys.readouterr().err == NO_HOOKS
+    assert capsys.readouterr().err == ""
 
 
 def test_web_missing_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -310,14 +475,14 @@ def test_web_missing_git(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
 def test_web_missing_node(tmp_path: Path) -> None:
     project = _project(tmp_path)
     runner = FakeRunner(project, missing=["node"])
-    with pytest.raises(SetupError, match="node and npm were not found on PATH"):
+    with pytest.raises(SetupError, match="node was not found on PATH"):
         create(WEB, runner, project, tmp_path / "home")
     assert runner.calls == ["uv --version | ."]
 
 
 def test_web_files(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    _create(replace(WEB, python="3.13", type_mode="strict"), project)
+    _create(replace(WEB, python="3.13", type_mode="standard"), project)
     files = sorted(
         path.relative_to(project).as_posix()
         for path in project.rglob("*")
@@ -352,14 +517,16 @@ def test_web_files(tmp_path: Path) -> None:
         "frontend/tsconfig.node.json",
         "frontend/vite.config.ts",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
     ]
     pyproject = (project / "backend/pyproject.toml").read_text(encoding="utf-8")
     assert pyproject.startswith('[project]\nname = "demo-app-backend"\n')
     assert 'build-backend = "uv_build"\n[tool.ruff]\n' in pyproject
     assert 'target-version = "py313"' in pyproject
-    assert 'typeCheckingMode = "strict"' in pyproject
+    assert 'typeCheckingMode = "standard"' in pyproject
     assert 'pythonVersion = "3.13"' in pyproject
+    assert 'include = ["src", "tests", "../scripts"]' in pyproject
     assert (project / ".gitignore").read_text(encoding="utf-8").startswith("# Python\n")
     assert (
         (project / "backend/tests/test_health.py")
@@ -368,11 +535,16 @@ def test_web_files(tmp_path: Path) -> None:
     )
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
+    assert '"lint:fix": "eslint . --fix",' in package
     assert f'"node": ">={VERSIONS["NODE_MIN"]}"' in package
     assert f'"react": "{VERSIONS["NPM_REACT"]}",' in package
     assert '<script type="module" src="/src/main.tsx"></script>' in (
         project / "frontend/index.html"
     ).read_text(encoding="utf-8")
+    app_tsx = (project / "frontend/src/App.tsx").read_text(encoding="utf-8")
+    assert 'role="status"' in app_tsx
+    assert 'aria-live="polite"' in app_tsx
+    assert 'aria-atomic="true"' in app_tsx
     readme = (project / "README.md").read_text(encoding="utf-8")
     assert "Backend source lives in backend/src/demo_app_backend/." in readme
     assert "uv --directory backend run uvicorn demo_app_backend.main:app --reload" in readme
@@ -380,6 +552,16 @@ def test_web_files(tmp_path: Path) -> None:
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/web/check.py"
     )
+    assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
+        "scripts/web/dev.py"
+    ).replace("__BACKEND_PACKAGE_NAME__", "demo_app_backend")
+
+
+def test_web_default_type_mode_is_strict(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(WEB, project)
+    pyproject = (project / "backend/pyproject.toml").read_text(encoding="utf-8")
+    assert 'typeCheckingMode = "strict"' in pyproject
 
 
 def test_playwright_installs_browser_after_npm(
@@ -387,8 +569,8 @@ def test_playwright_installs_browser_after_npm(
 ) -> None:
     monkeypatch.setitem(PROFILES, "web", replace(PROFILES["web"], playwright=True))
     calls = _create(WEB, _project(tmp_path)).calls
-    npm = calls.index("npm install --no-audit --legacy-peer-deps | frontend")
-    assert calls[npm + 1] == "npm exec playwright install chromium | frontend"
+    frontend_calls = [call for call in calls if call.endswith(" | frontend")]
+    assert frontend_calls == [NPM_INSTALL, PLAYWRIGHT_INSTALL]
 
 
 GAME = replace(BASE, profile="game")
@@ -396,29 +578,49 @@ PLAYWRIGHT_INSTALL = "npm exec playwright install chromium | frontend"
 
 
 def test_game_calls(tmp_path: Path) -> None:
-    calls = _create(GAME, _project(tmp_path)).calls
-    npm = WEB_CALLS.index("npm install --no-audit --legacy-peer-deps | frontend")
-    assert calls == [*WEB_CALLS[: npm + 1], PLAYWRIGHT_INSTALL, *WEB_CALLS[npm + 1 :]]
+    _assert_split_calls(
+        _create(GAME, _project(tmp_path)).calls,
+        pre=WEB_PRE_CALLS,
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL, PLAYWRIGHT_INSTALL],
+        post=[WEB_HOOK_INSTALL],
+    )
 
 
 def test_game_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _create(GAME, _project(tmp_path))
     captured = capsys.readouterr()
-    assert captured.out == (
-        "Creating game project: demo-app (FastAPI backend, Phaser game frontend)\n"
-        "Installing pre-push hook...\n"
-        "\n"
-        "Done. Next: uv run scripts/check.py\n"
+    _assert_split_stdout(
+        captured.out,
+        header="Creating game project: demo-app (FastAPI backend, Phaser game frontend)",
+        backend_banners=[
+            "Adding backend runtime dependencies...",
+            "Adding backend dev tooling...",
+        ],
+        frontend_banners=[
+            "Installing frontend dependencies...",
+            "Installing Playwright Chromium...",
+        ],
+        footer=[
+            "Installing pre-commit and pre-push hooks...",
+            "",
+            "Done. Next:",
+            "  uv run scripts/check.py",
+            "  uv --directory backend run uvicorn demo_app_backend.main:app --reload",
+            "  npm --prefix frontend run dev",
+        ],
     )
     assert captured.err == ""
 
 
 def test_game_no_git_still_installs_browser(tmp_path: Path) -> None:
     runner = _create(replace(GAME, no_git=True), _project(tmp_path))
-    assert runner.calls[-2:] == [
-        "npm install --no-audit --legacy-peer-deps | frontend",
-        PLAYWRIGHT_INSTALL,
-    ]
+    _assert_split_calls(
+        runner.calls,
+        pre=["uv --version | .", "node --version | .", WEB_INIT],
+        backend=WEB_BACKEND_CALLS,
+        frontend=[NPM_INSTALL, PLAYWRIGHT_INSTALL],
+    )
 
 
 def test_game_files(tmp_path: Path) -> None:
@@ -458,10 +660,12 @@ def test_game_files(tmp_path: Path) -> None:
         "frontend/tsconfig.node.json",
         "frontend/vite.config.ts",
         "scripts/check.py",
+        "scripts/dev.py",
         "scripts/fix.py",
     ]
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
+    assert '"lint:fix": "eslint . --fix",' in package
     assert '"phaser": "' in package
     assert '"@playwright/test": "' in package
     assert "__" not in package
@@ -479,15 +683,16 @@ def test_game_files(tmp_path: Path) -> None:
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "Install Playwright Chromium" in ci
     assert "require('./package.json').scripts['test:e2e']" in ci
+    assert "Frontend typecheck" in ci
+    assert ci.index("npm run lint") < ci.index("npm run typecheck") < ci.index("npm run test:e2e")
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/game/check.py"
     )
 
 
 DESKTOP = replace(BASE, profile="desktop")
-PYSIDE6_ADD = f"uv add {pin('PY_PYSIDE6')} | ."
+DESKTOP_RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} {pin('PY_PYSIDE6')} | ."
 DESKTOP_PATHS = [
-    "src/demo_app/__main__.py",
     "src/demo_app/models/__init__.py",
     "src/demo_app/services/__init__.py",
     "src/demo_app/ui/__init__.py",
@@ -500,7 +705,7 @@ def test_desktop_calls(tmp_path: Path) -> None:
     base = _create(BASE, _project(tmp_path / "base")).calls
     desktop = _create(DESKTOP, _project(tmp_path / "desktop")).calls
     runtime = base.index(RUNTIME_ADD)
-    assert desktop == [*base[: runtime + 1], PYSIDE6_ADD, *base[runtime + 1 :]]
+    assert desktop == [*base[:runtime], DESKTOP_RUNTIME_ADD, *base[runtime + 1 :]]
 
 
 def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -508,12 +713,14 @@ def test_desktop_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     captured = capsys.readouterr()
     assert captured.out == (
         "Creating Python project: demo-app "
-        "(demo_app, Python 3.12, pyright standard, profile desktop)\n"
+        "(demo_app, Python 3.12, pyright strict, profile desktop)\n"
         "Adding dev tooling...\n"
         "Adding runtime dependencies...\n"
         "Installing pre-commit and pre-push hooks...\n"
         "\n"
-        "Done. Next: uv run scripts/check.py\n"
+        "Done. Next:\n"
+        "  uv run scripts/check.py\n"
+        "  uv run python -m demo_app\n"
     )
     assert captured.err == ""
 
@@ -540,11 +747,11 @@ def test_desktop_files(tmp_path: Path) -> None:
             "UI code lives in src/demo_app/ui/. Tests live in tests/.",
         )
         .replace(
-            "    uv run scripts/check.py\n",
-            "    uv run python -m demo_app\n    uv run scripts/check.py\n",
+            "    uv run scripts/dev.py\n",
+            "    uv run python -m demo_app\n    uv run scripts/dev.py\n",
         ),
-        "pyproject.toml": base["pyproject.toml"].replace(
-            '    "tests/*"\n]', '    "tests/*",\n    "src/*/__main__.py"\n]'
+        "src/demo_app/__main__.py": read_template("desktop/__main__.py").replace(
+            "__PACKAGE_NAME__", "demo_app"
         ),
         ".gitattributes": base[".gitattributes"].replace(
             "*.txt text eol=lf\n", "*.txt text eol=lf\n*.ps1 text eol=lf\n"
@@ -558,7 +765,12 @@ def test_desktop_files(tmp_path: Path) -> None:
             "      - name: Sync dependencies\n",
         ),
     }
-    for path in ("README.md", "pyproject.toml", ".gitattributes", ".github/workflows/ci.yml"):
+    for path in (
+        "README.md",
+        "src/demo_app/__main__.py",
+        ".gitattributes",
+        ".github/workflows/ci.yml",
+    ):
         assert expected[path] != base[path], path
     assert {path: desktop[path] for path in base} == expected
 
@@ -567,6 +779,7 @@ def test_desktop_files(tmp_path: Path) -> None:
         "Source code lives in src/demo_app/. UI code lives in src/demo_app/ui/. "
         "Tests live in tests/.\n\n"
         "    uv run python -m demo_app\n"
+        "    uv run scripts/dev.py\n"
         "    uv run scripts/check.py\n"
         "    uv run scripts/fix.py\n"
     )
@@ -592,9 +805,7 @@ def test_web_refuses_existing_path(tmp_path: Path, path: str) -> None:
     runner = FakeRunner(project)
     with pytest.raises(SetupError) as info:
         create(WEB, runner, project, tmp_path / "home")
-    assert str(info.value) == (
-        f"{path} already exists. Run this only in a fresh project directory."
-    )
+    assert f"Target directory is not empty ({path})." in str(info.value)
     assert runner.calls == []
 
 
@@ -613,7 +824,10 @@ def test_profile_data_is_complete(name: str) -> None:
     profile = PROFILES[name]
     versions = bundled_versions()
     assert profile.name == name
+    assert profile.summary
+    assert profile.next_steps
     for add in profile.uv_adds:
+        assert add.message
         for key in add.pins:
             assert key in PIN_PACKAGES
             assert key in versions
@@ -658,7 +872,7 @@ def test_dry_run_base(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     out = captured.out
     assert (
         "Dry run: Creating Python project: demo-app "
-        "(demo_app, Python 3.12, pyright standard, profile base)"
+        "(demo_app, Python 3.12, pyright strict, profile base)"
     ) in out
     assert f"Target: {project}" in out
     assert "Names: project=demo-app, package=demo_app" in out
@@ -669,8 +883,7 @@ def test_dry_run_base(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     assert "  [.] uv init --package --no-workspace --name demo-app --python 3.12" in out
     assert f"  [.] {DEV_ADD.removesuffix(' | .')}" in out
     assert f"  [.] {RUNTIME_ADD.removesuffix(' | .')}" in out
-    assert "  [.] uv run pre-commit install" in out
-    assert "  [.] uv run pre-commit install --hook-type pre-push" in out
+    assert "  [.] uv run pre-commit install --hook-type pre-commit --hook-type pre-push" in out
     assert "No files were written and no commands were executed." in out
 
 
@@ -716,12 +929,15 @@ def test_dry_run_web(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
     assert "  [append] .gitignore" in out
     assert "  [write] frontend/package.json" in out
     assert "  [write] .github/workflows/ci.yml" in out
-    assert "  [.] git init" in out
     assert f"  [.] {WEB_INIT.removesuffix(' | .')}" in out
+    assert "  [.] git init" in out
     assert f"  [backend] {WEB_RUNTIME_ADD.removesuffix(' | backend')}" in out
-    assert f"  [backend] {DEV_ADD.removesuffix(' | .')}" in out
+    assert f"  [backend] {DEV_ADD.removesuffix(' | .').replace('--frozen ', '')}" in out
     assert "  [frontend] npm install --no-audit --legacy-peer-deps" in out
-    assert "  [.] uv --project backend run pre-commit install --hook-type pre-push" in out
+    assert (
+        "  [.] uv --project backend run pre-commit install "
+        "--hook-type pre-commit --hook-type pre-push"
+    ) in out
 
 
 def test_dry_run_web_no_git_omits_git_and_hooks(
@@ -794,7 +1010,7 @@ def test_dry_run_preflight_and_pin_errors(
     monkeypatch.chdir(project)
     assert main(["--dry-run"]) == 1
     captured = capsys.readouterr()
-    assert "pyproject.toml already exists." in captured.err
+    assert "Target directory is not empty (pyproject.toml)." in captured.err
     assert "incomplete" not in captured.err
 
     fresh = _project(tmp_path / "fresh")
@@ -811,4 +1027,1030 @@ def test_dry_run_template_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(reposeed.create, "read_template", lambda _name: "__MISSING_TOKEN__")
     with pytest.raises(TemplateError, match="__MISSING_TOKEN__"):
         _create(replace(BASE, dry_run=True), project)
+
+
+def test_target_directory_mode_creates_folder_and_prints_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+    assert (target / "src/my_app/__init__.py").is_file()
+    captured = capsys.readouterr()
+    assert captured.out.endswith("\nDone. Next: cd my-app && uv run scripts/check.py\n")
+
+
+def test_target_directory_with_spaces_quotes_cd_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "My App"
+    runner = FakeRunner(target)
+    options = replace(BASE, name="My App", target=Path("My App"))
+    create(options, runner, workspace, tmp_path / "home")
+
+    captured = capsys.readouterr()
+    assert captured.out.endswith('\nDone. Next: cd "My App" && uv run scripts/check.py\n')
+
+
+def test_dot_target_uses_standard_done_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    runner = FakeRunner(project)
+    create(replace(BASE, target=Path(".")), runner, project, tmp_path / "home")
+    assert capsys.readouterr().out.endswith("\nDone. Next: uv run scripts/check.py\n")
+
+
+@pytest.mark.parametrize("profile", sorted(PROFILES))
+@pytest.mark.parametrize(
+    ("existing_rel", "expected_entry"),
+    [
+        ("README.md", "README.md"),
+        (".editorconfig", ".editorconfig"),
+        (".github/workflows/ci.yml", ".github"),
+        ("src/existing.py", "src"),
+    ],
+)
+def test_refuses_non_empty_folder_for_all_profiles(
+    tmp_path: Path, profile: str, existing_rel: str, expected_entry: str
+) -> None:
+    project = _project(tmp_path)
+    existing = project / existing_rel
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("keep me", encoding="utf-8")
+
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert expected_entry in str(info.value)
+    assert "reposeed my-app" in str(info.value)
+    assert runner.calls == []
+    assert existing.read_text(encoding="utf-8") == "keep me"
+
+
+def test_refuses_non_empty_folder_truncates_sample_entries(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    for idx in range(7):
+        (project / f"file{idx}.txt").write_text("x", encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert "file0.txt, file1.txt, file2.txt, file3.txt, file4.txt (+2 more)" in str(info.value)
+
+
+def test_refuses_existing_file_as_target_or_parent(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    blocker = workspace / "not-a-dir"
+    blocker.write_text("data", encoding="utf-8")
+
+    runner = FakeRunner(blocker)
+    with pytest.raises(SetupError, match="not a directory"):
+        create(replace(BASE, target=Path("not-a-dir")), runner, workspace, tmp_path / "home")
+    with pytest.raises(SetupError, match="Parent path is not a directory"):
+        create(replace(BASE, target=Path("not-a-dir/sub")), runner, workspace, tmp_path / "home")
+    assert blocker.read_text(encoding="utf-8") == "data"
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+@pytest.mark.parametrize("keep_on_error", [False, True])
+def test_split_profile_failed_uv_init_leaves_no_git_dir(
+    tmp_path: Path, profile: str, keep_on_error: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingUvInitRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "init"]:
+                raise CommandError(command, 2)
+            super().run(command, cwd)
+
+    runner = FailingUvInitRunner(target)
+    options = replace(
+        BASE, name="my-app", profile=profile, target=Path("my-app"), keep_on_error=keep_on_error
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert isinstance(info.value.cause, CommandError)
+    assert not any(call.startswith("git init") for call in runner.calls)
+    assert not (target / ".git").exists()
+    if keep_on_error:
+        assert target.is_dir()
+        assert info.value.cleanup_status == "kept"
+    else:
+        assert not target.exists()
+        assert info.value.cleanup_status == "cleaned"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add", "ruff"], 7),
+        KeyboardInterrupt(),
+        PermissionError(13, "disk full"),
+    ],
+    ids=["command-error", "interrupt", "oserror"],
+)
+def test_cleanup_removes_newly_created_target_including_readonly_git_files(
+    tmp_path: Path, error: BaseException
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "nested" / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                # Simulate Windows-style read-only git object created during uv init.
+                obj = cwd / ".git" / "objects" / "readonly"
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_text("blob", encoding="utf-8")
+                obj.chmod(stat.S_IREAD)
+                raise error
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("nested/my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cause is error
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "cleaned"
+    assert not target.exists()
+    assert not (workspace / "nested").exists()
+
+
+def test_keep_on_error_preserves_newly_created_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 3)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"), keep_on_error=True)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.cleanup_status == "kept"
+    assert target.is_dir()
+    assert (target / "pyproject.toml").is_file()
+
+
+def test_cleanup_in_existing_empty_folder_keeps_folder_removes_created_entries(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 5)
+            super().run(command, cwd)
+
+    runner = FailingAddRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+
+    assert info.value.created_root is False
+    assert info.value.cleanup_status == "cleaned"
+    assert project.is_dir()
+    assert list(project.iterdir()) == []
+
+
+def test_cleanup_failure_reports_failed_status_and_exact_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    class FailingAddRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                raise CommandError(command, 4)
+            super().run(command, cwd)
+
+    def locked_remove(_path: Path) -> None:
+        raise PermissionError(13, "file is in use")
+
+    monkeypatch.setattr(reposeed.create, "_remove_tree", locked_remove)
+    runner = FailingAddRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, workspace, tmp_path / "home")
+
+    assert info.value.target == target
+    assert info.value.created_root is True
+    assert info.value.cleanup_status == "failed"
+    assert isinstance(info.value.cleanup_error, PermissionError)
+    assert target.is_dir()
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes | None]:
+    """Snapshot every file (bytes) and directory (None) below ``root`` including dotfiles."""
+    result: dict[str, bytes | None] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            rel = (base / name).relative_to(root).as_posix()
+            result[rel] = None
+        for name in filenames:
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            result[rel] = path.read_bytes()
+    return result
+
+
+class FailingRunner(FakeRunner):
+    """FakeRunner that injects an error on a matching command prefix."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        fail_on: tuple[str, ...],
+        error: BaseException,
+        create_before_fail: bool = False,
+        readonly_git: bool = False,
+    ) -> None:
+        super().__init__(root)
+        self.fail_on = fail_on
+        self.error = error
+        self.create_before_fail = create_before_fail
+        self.readonly_git = readonly_git
+
+    def run(self, command: Sequence[str], cwd: Path) -> None:
+        if tuple(command[: len(self.fail_on)]) == self.fail_on:
+            if self.create_before_fail:
+                (cwd / ".partial-artifact").write_text("partial\n", encoding="utf-8")
+            raise self.error
+        super().run(command, cwd)
+        if self.readonly_git and (self.root / ".git").is_dir():
+            pack_dir = self.root / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            pack_file = pack_dir / "pack-test.idx"
+            pack_file.write_bytes(b"readonly-git-object")
+            os.chmod(pack_file, stat.S_IREAD)
+
+
+@pytest.mark.parametrize("profile", ["base", "desktop", "web", "game"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        CommandError(["uv", "add"], 2),
+        KeyboardInterrupt(),
+        PermissionError(13, "Permission denied"),
+    ],
+    ids=["command", "interrupt", "oserror"],
+)
+def test_rollback_restores_empty_folder_across_profiles(
+    tmp_path: Path, profile: str, error: BaseException
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=error, create_before_fail=True)
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, type(error))
+    assert info.value.cleanup_status == "cleaned"
+    assert _snapshot_tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("profile", "fail_on"),
+    [
+        ("base", ("uv", "init")),
+        ("base", ("uv", "add")),
+        ("base", ("uv", "run", "pre-commit")),
+        ("web", ("git", "init")),
+        ("web", ("npm", "install")),
+        ("game", ("npm", "exec", "playwright")),
+        ("game", ("uv", "--project", "backend", "run", "pre-commit")),
+    ],
+)
+def test_rollback_at_every_command_step(
+    tmp_path: Path, profile: str, fail_on: tuple[str, ...]
+) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=fail_on,
+        error=CommandError(list(fail_on), 3),
+        create_before_fail=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 3
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (project / ".gitignore").write_text("custom.log\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    real_write = reposeed.create.write_file
+    calls = 0
+
+    def flaky_write(path: Path, text: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("disk full")
+        real_write(path, text)
+
+    monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
+    runner = FakeRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, force=True), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, OSError)
+    assert "disk full" in str(info.value.cause)
+    assert _snapshot_tree(project) == before
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_rollback_preserves_preexisting_files_and_gitignore(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# user rules\nsecret.env\n", encoding="utf-8")
+    (project / "notes").mkdir()
+    (project / "notes" / "todo.txt").write_text("keep me\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    fail_on = ("uv", "run", "pre-commit") if profile == "base" else ("npm", "install")
+    runner = FailingRunner(project, fail_on=fail_on, error=CommandError(list(fail_on), 1))
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(BASE, profile=profile, force=True), runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+
+    assert _snapshot_tree(project) == before
+
+
+def test_retry_succeeds_immediately_after_failed_run(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    failing = FailingRunner(
+        project,
+        fail_on=("npm", "install"),
+        error=CommandError(["npm", "install"], 1),
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(replace(WEB, force=True), failing, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend").exists()
+    assert not (project / "frontend").exists()
+
+    # Retry succeeds with --force while preserving pre-existing unrelated files.
+    _create(replace(WEB, force=True), project)
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_rollback_removes_readonly_git_files(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    before = _snapshot_tree(project)
+    runner = FailingRunner(
+        project,
+        fail_on=("uv", "add"),
+        error=CommandError(["uv", "add"], 1),
+        readonly_git=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert _snapshot_tree(project) == before
+
+
+def test_marker_removed_on_success(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(BASE, project)
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_refuses_incomplete_marker_without_force(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / MARKER_NAME).write_text('{"created": []}\n', encoding="utf-8")
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert MARKER_NAME in str(info.value)
+    assert "--force" in str(info.value)
+    assert runner.calls == []
+
+
+def test_force_recovers_from_fresh_paths_and_incomplete_marker(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("stale\n", encoding="utf-8")
+    (project / "leftover_dir").mkdir()
+    (project / "leftover_dir" / "partial.txt").write_text("stale\n", encoding="utf-8")
+    (project / MARKER_NAME).write_text(
+        json.dumps({"created": ["leftover_dir", "leftover_dir/partial.txt"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    _create(replace(BASE, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "leftover_dir").exists()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+    assert (
+        (project / "pyproject.toml")
+        .read_text(encoding="utf-8")
+        .startswith('[project]\nname = "demo-app"\n')
+    )
+
+
+def test_force_handles_corrupt_marker_and_split_fresh_paths(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "backend").mkdir()
+    (project / "backend" / "stale.py").write_text("old\n", encoding="utf-8")
+    (project / "frontend").mkdir()
+    (project / MARKER_NAME).write_text("not-valid-json", encoding="utf-8")
+
+    _create(replace(WEB, force=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert not (project / "backend" / "stale.py").exists()
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "frontend/package.json").is_file()
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT\n"
+
+
+def test_force_still_refuses_home(tmp_path: Path) -> None:
+    runner = FakeRunner(tmp_path)
+    with pytest.raises(SetupError) as info:
+        create(replace(BASE, force=True), runner, tmp_path, tmp_path)
+    assert str(info.value) == (
+        f"Refusing to scaffold directly in HOME: {tmp_path.resolve()}. "
+        "Create and enter a project directory first."
+    )
+    assert runner.calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rollback_failure_leaves_marker_and_preserves_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    real_remove = reposeed.rollback._remove_entry
+
+    def locked_remove(path: Path) -> None:
+        if path.name == "pyproject.toml":
+            raise PermissionError(13, "file is locked")
+        real_remove(path)
+
+    monkeypatch.setattr(reposeed.rollback, "_remove_entry", locked_remove)
+    runner = FailingRunner(project, fail_on=("uv", "add"), error=CommandError(["uv", "add"], 9))
+    with pytest.raises(ScaffoldError) as info:
+        create(BASE, runner, project, tmp_path / "home")
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 9
+    assert info.value.cleanup_status == "failed"
+    assert (project / MARKER_NAME).is_file()
+    assert (project / "pyproject.toml").is_file()
+
+
+def test_rollback_tracker_prunes_new_dirs_and_skips_redundant_marker_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    tracker = RollbackTracker(project)
+    writes = 0
+    real_write = tracker._write_marker
+
+    def counting_write(created: Sequence[str]) -> None:
+        nonlocal writes
+        writes += 1
+        real_write(created)
+
+    monkeypatch.setattr(tracker, "_write_marker", counting_write)
+    tracker.start()
+    assert writes == 1
+
+    # No new entries: sync() should not rewrite the marker.
+    tracker.sync()
+    assert writes == 1
+
+    # Newly created directories should be recorded only at their top-level root.
+    nested = project / ".venv" / "lib" / "site-packages" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    tracker.sync()
+    assert writes == 2
+
+    recorded = json.loads((project / MARKER_NAME).read_text(encoding="utf-8"))["created"]
+    assert recorded == [".venv", "pyproject.toml"]
+
+    # Adding more files inside an already-tracked directory should not rewrite the marker.
+    (nested / "extra.py").write_text("y = 2\n", encoding="utf-8")
+    tracker.sync()
+    assert writes == 2
+
+    assert tracker.rollback() is True
+    assert list(project.iterdir()) == []
+
+
+def test_rollback_tracker_preserves_preexisting_dir_and_removes_new_inner_paths(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+    notes = project / "notes"
+    notes.mkdir()
+    (notes / "keep.txt").write_text("keep\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    tracker = RollbackTracker(project)
+    tracker.start()
+
+    # Add a new file and a new nested directory inside the pre-existing directory.
+    (notes / "added.txt").write_text("remove me\n", encoding="utf-8")
+    sub = notes / "new_sub" / "deep"
+    sub.mkdir(parents=True)
+    (sub / "leaf.txt").write_text("remove tree\n", encoding="utf-8")
+    tracker.sync()
+
+    recorded = json.loads((project / MARKER_NAME).read_text(encoding="utf-8"))["created"]
+    assert recorded == ["notes/added.txt", "notes/new_sub"]
+
+    assert tracker.rollback() is True
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_tracker_deletes_readonly_tree_and_directory_symlink_safely(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+    external = tmp_path / "external_target"
+    external.mkdir()
+    external_file = external / "important.txt"
+    external_file.write_text("do not delete\n", encoding="utf-8")
+
+    tracker = RollbackTracker(project)
+    tracker.start()
+
+    # Create a nested read-only directory tree.
+    ro_dir = project / "readonly_tree" / "inner"
+    ro_dir.mkdir(parents=True)
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("readonly\n", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+    os.chmod(ro_dir, stat.S_IREAD | stat.S_IEXEC)
+
+    # Create a symlink to an external directory when the platform permits symlinks.
+    link = project / "ext_link"
+    created_symlink = False
+    try:
+        link.symlink_to(external, target_is_directory=True)
+        created_symlink = True
+    except OSError:
+        created_symlink = False
+
+    tracker.sync()
+    assert tracker.rollback() is True
+    assert list(project.iterdir()) == []
+    if created_symlink:
+        assert external_file.read_text(encoding="utf-8") == "do not delete\n"
+
+
+def test_create_skips_tracker_when_created_root_is_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "my-app"
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("RollbackTracker should not be created when created_root is True")
+
+    monkeypatch.setattr(reposeed.create, "RollbackTracker", fail_if_called)
+    runner = FakeRunner(target)
+    options = replace(BASE, name="my-app", target=Path("my-app"))
+    create(options, runner, workspace, tmp_path / "home")
+    assert (target / "pyproject.toml").is_file()
+    assert not (target / MARKER_NAME).exists()
+
+
+def test_create_skips_redundant_final_sync_before_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    sync_calls = 0
+    real_sync = RollbackTracker.sync
+
+    def counting_sync(self: RollbackTracker) -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+        real_sync(self)
+
+    monkeypatch.setattr(RollbackTracker, "sync", counting_sync)
+    _create(BASE, project)
+    # _init_python + 2 uv_adds + _write_files + _install_frontend = 5 (no 6th sync after hooks).
+    assert sync_calls == 5
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_uv_add_defers_sync_and_merges_hooks(tmp_path: Path, name: str) -> None:
+    runner = _create(replace(BASE, profile=name), _project(tmp_path))
+    uv_adds = [call for call in runner.calls if call.startswith("uv add ")]
+    assert len(uv_adds) == 2
+    assert all(" --frozen " in call for call in uv_adds[:-1])
+    assert " --frozen " not in uv_adds[-1]
+    if name == "desktop":
+        assert pin("PY_PYTHON_DOTENV") in uv_adds[-1]
+        assert pin("PY_PYSIDE6") in uv_adds[-1]
+    hook_calls = [call for call in runner.calls if "pre-commit install" in call]
+    assert len(hook_calls) == 1
+    if name in ("base", "desktop"):
+        assert hook_calls == [HOOKS_INSTALL]
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_workflow_has_readonly_permissions(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "\npermissions:\n  contents: read\n" in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_triggers_and_concurrency(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "on:\n  push:\n    branches: [main]\n  pull_request:\n" in ci
+    assert (
+        "concurrency:\n"
+        "  group: ${{ github.workflow }}-${{ github.ref }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ) in ci
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_ci_job_layout(tmp_path: Path, name: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=name), project)
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if name in ("base", "desktop"):
+        assert "jobs:\n  check:\n" in ci
+        assert "  backend:\n" not in ci
+        assert "  frontend:\n" not in ci
+        return
+
+    assert "jobs:\n  backend:\n" in ci
+    assert "\n  frontend:\n    runs-on: ubuntu-latest\n" in ci
+    assert "  check:\n" not in ci
+    assert "needs:" not in ci
+    assert ci.count("- uses: actions/checkout@v6") == 2
+    assert (
+        "      - name: Install Python\n"
+        "        working-directory: backend\n"
+        "        run: uv python install\n"
+    ) in ci
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+def test_split_installs_overlap_and_preserve_file_ordering(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    barrier = threading.Barrier(2, timeout=5.0)
+    observations: dict[str, bool] = {}
+    prefixes_seen: list[tuple[str, tuple[str, ...]]] = []
+
+    class BarrierRunner(FakeRunner):
+        def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None:
+            with self._lock:
+                prefixes_seen.append((prefix, tuple(command[:2])))
+            if list(command[:2]) == ["uv", "add"] and "--frozen" in command:
+                pyproject = (self.root / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+                observations["ruff_not_appended_yet"] = "[tool.ruff]" not in pyproject
+                barrier.wait()
+            elif list(command[:2]) == ["npm", "install"]:
+                observations["package_json_ready"] = (
+                    self.root / "frontend" / "package.json"
+                ).is_file()
+                barrier.wait()
+            super().run(command, cwd)
+
+    runner = BarrierRunner(project)
+    create(replace(BASE, profile=profile), runner, project, tmp_path / "home")
+
+    assert observations == {"ruff_not_appended_yet": True, "package_json_ready": True}
+    assert ("backend", ("uv", "add")) in prefixes_seen
+    assert ("frontend", ("npm", "install")) in prefixes_seen
+    final_pyproject = (project / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[tool.ruff]" in final_pyproject
+
+
+@pytest.mark.parametrize("created_root", [False, True], ids=["in-place-rollback", "new-target"])
+def test_split_install_waits_for_sibling_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, created_root: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if created_root:
+        target = workspace / "my-app"
+        options = replace(WEB, name="my-app", target=Path("my-app"))
+        cwd = workspace
+    else:
+        target = _project(tmp_path)
+        options = WEB
+        cwd = target
+
+    sibling_started = threading.Event()
+    sibling_finished = threading.Event()
+    sibling_done_at_cleanup: list[bool] = []
+
+    class SlowSiblingRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                sibling_started.set()
+                time.sleep(0.08)
+                (cwd / "slow-artifact.txt").write_text("done\n", encoding="utf-8")
+                sibling_finished.set()
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                assert sibling_started.wait(timeout=5.0)
+                raise CommandError(command, 2)
+            super().run(command, cwd)
+
+    if created_root:
+        real_cleanup = reposeed.create._cleanup_target
+
+        def checked_cleanup(root: Path, created_dirs: Sequence[Path]) -> None:
+            sibling_done_at_cleanup.append(sibling_finished.is_set())
+            real_cleanup(root, created_dirs)
+
+        monkeypatch.setattr(reposeed.create, "_cleanup_target", checked_cleanup)
+    else:
+        real_rollback = reposeed.rollback.RollbackTracker.rollback
+
+        def checked_rollback(self: reposeed.rollback.RollbackTracker) -> bool:
+            sibling_done_at_cleanup.append(sibling_finished.is_set())
+            return real_rollback(self)
+
+        monkeypatch.setattr(reposeed.rollback.RollbackTracker, "rollback", checked_rollback)
+
+    runner = SlowSiblingRunner(target)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, cwd, tmp_path / "home")
+
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cleanup_status == "cleaned"
+    assert sibling_done_at_cleanup == [True]
+    if created_root:
+        assert not target.exists()
+    else:
+        assert list(target.iterdir()) == []
+
+
+def test_split_install_both_fail_surfaces_first_error_after_both_finish(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    frontend_failed = threading.Event()
+    backend_finished = threading.Event()
+
+    class DualFailRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                frontend_failed.set()
+                raise CommandError(command, 11)
+            if list(command[:2]) == ["uv", "add"]:
+                assert frontend_failed.wait(timeout=5.0)
+                time.sleep(0.05)
+                backend_finished.set()
+                raise CommandError(command, 22)
+            super().run(command, cwd)
+
+    runner = DualFailRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(WEB, runner, project, tmp_path / "home")
+
+    assert backend_finished.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 11
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_backend_failure_terminates_and_skips_playwright(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    npm_started = threading.Event()
+    terminated = threading.Event()
+
+    class CancellingGameRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                npm_started.set()
+                assert terminated.wait(timeout=5.0)
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                assert npm_started.wait(timeout=5.0)
+                raise CommandError(command, 5, output_tail=["backend failed"])
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    runner = CancellingGameRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 5
+    assert info.value.cause.output_tail == ("backend failed",)
+    assert not any("playwright" in call for call in runner.calls)
+    out = capsys.readouterr().out
+    assert "Installing Playwright Chromium..." not in out
+    assert "Adding backend dev tooling..." not in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_frontend_failure_skips_second_uv_add(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    uv_started = threading.Event()
+    terminated = threading.Event()
+
+    class CancellingWebRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"] and "--frozen" in command:
+                uv_started.set()
+                assert terminated.wait(timeout=5.0)
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["npm", "install"]:
+                assert uv_started.wait(timeout=5.0)
+                raise CommandError(command, 6, output_tail=["npm ERR! E404"])
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    runner = CancellingWebRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(WEB, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 6
+    uv_adds = [call for call in runner.calls if call.startswith("uv add ")]
+    assert len(uv_adds) == 1
+    out = capsys.readouterr().out
+    assert "Adding backend dev tooling..." not in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_subprocess_failure_terminates_sibling_and_preserves_tail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from reposeed.tools import SubprocessRunner
+
+    project = _project(tmp_path)
+    sibling_ready = tmp_path / "sibling.ready"
+    real_runner = SubprocessRunner()
+
+    class HybridSplitRunner(FakeRunner):
+        def run_prefixed(self, command: Sequence[str], cwd: Path, prefix: str) -> None:
+            if list(command[:2]) == ["npm", "install"]:
+                script = (
+                    "import pathlib, sys, time\n"
+                    "pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')\n"
+                    "print('npm working...', flush=True)\n"
+                    "time.sleep(30)\n"
+                )
+                real_runner.run_prefixed(
+                    [sys.executable, "-c", script, str(sibling_ready)], cwd, prefix
+                )
+                return
+            if list(command[:2]) == ["uv", "add"]:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not sibling_ready.exists():
+                    time.sleep(0.02)
+                script = (
+                    "import sys\n"
+                    "print('resolving packages...', flush=True)\n"
+                    "print('error: Failed to download fastapi', file=sys.stderr, flush=True)\n"
+                    "sys.exit(4)\n"
+                )
+                real_runner.run_prefixed([sys.executable, "-c", script], cwd, prefix)
+                return
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            real_runner.terminate_active()
+
+        def write_line(self, line: str) -> None:
+            real_runner.write_line(line)
+
+    started = time.monotonic()
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, HybridSplitRunner(project), project, tmp_path / "home")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 5.0
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cause.code == 4
+    assert info.value.cause.output_tail == (
+        "resolving packages...",
+        "error: Failed to download fastapi",
+    )
+    out = capsys.readouterr().out
+    assert "Installing Playwright Chromium..." not in out
+    assert "[backend] error: Failed to download fastapi\n" in out
+    assert info.value.cleanup_status == "cleaned"
+    assert list(project.iterdir()) == []
+
+
+def test_split_install_keyboard_interrupt_cancels_terminates_and_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    both_started = threading.Barrier(2, timeout=5.0)
+    terminated = threading.Event()
+    workers_done = [False, False]
+    done_at_rollback: list[list[bool]] = []
+
+    class InterruptibleRunner(FakeRunner):
+        def run(self, command: Sequence[str], cwd: Path) -> None:
+            if list(command[:2]) == ["uv", "add"]:
+                both_started.wait()
+                assert terminated.wait(timeout=5.0)
+                workers_done[0] = True
+                super().run(command, cwd)
+                return
+            if list(command[:2]) == ["npm", "install"]:
+                both_started.wait()
+                assert terminated.wait(timeout=5.0)
+                workers_done[1] = True
+                super().run(command, cwd)
+                return
+            super().run(command, cwd)
+
+        def terminate_active(self) -> None:
+            terminated.set()
+
+    real_wait = reposeed.create.wait
+    interrupted = False
+
+    def interrupting_wait(*args: object, **kwargs: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return real_wait(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(reposeed.create, "wait", interrupting_wait)
+    real_rollback = reposeed.rollback.RollbackTracker.rollback
+
+    def checked_rollback(self: reposeed.rollback.RollbackTracker) -> bool:
+        done_at_rollback.append(list(workers_done))
+        return real_rollback(self)
+
+    monkeypatch.setattr(reposeed.rollback.RollbackTracker, "rollback", checked_rollback)
+
+    runner = InterruptibleRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(GAME, runner, project, tmp_path / "home")
+
+    assert terminated.is_set()
+    assert isinstance(info.value.cause, KeyboardInterrupt)
+    assert done_at_rollback == [[True, True]]
+    assert not any("playwright" in call for call in runner.calls)
+    assert info.value.cleanup_status == "cleaned"
     assert list(project.iterdir()) == []
