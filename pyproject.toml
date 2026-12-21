@@ -29,8 +29,9 @@ addopts = "-m 'not e2e'"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-# Templates contain __PLACEHOLDER__ names, except templates/scripts/, which is copied
-# verbatim and linted here with the same rules generated projects use.
+# Templates contain __PLACEHOLDER__ names, except templates/scripts/*/dev.py, which are valid
+# Python modules linted here directly. Rendered check.py and fix.py scripts are linted and
+# type-checked by tests/test_script_templates.py.
 # Snapshots are generated projects with their own Ruff settings; they are compared, not linted.
 extend-exclude = [
     "src/reposeed/templates/base",
@@ -38,6 +39,13 @@ extend-exclude = [
     "src/reposeed/templates/desktop",
     "src/reposeed/templates/game",
     "src/reposeed/templates/web",
+    "src/reposeed/templates/scripts/_runner.py",
+    "src/reposeed/templates/scripts/base/check.py",
+    "src/reposeed/templates/scripts/base/fix.py",
+    "src/reposeed/templates/scripts/web/check.py",
+    "src/reposeed/templates/scripts/web/fix.py",
+    "src/reposeed/templates/scripts/game/check.py",
+    "src/reposeed/templates/scripts/game/fix.py",
     "tests/snapshots",
     "docs",
 ]
@@ -75,13 +83,21 @@ max-complexity = 10
 
 [tool.pyright]
 include = ["src"]
-# Same template exclusions as Ruff: templates/scripts/ is type-checked.
+# Same template exclusions as Ruff: templates/scripts/*/dev.py are type-checked directly,
+# while rendered check.py and fix.py scripts are checked by tests/test_script_templates.py.
 exclude = [
     "src/reposeed/templates/base",
     "src/reposeed/templates/common",
     "src/reposeed/templates/desktop",
     "src/reposeed/templates/game",
     "src/reposeed/templates/web",
+    "src/reposeed/templates/scripts/_runner.py",
+    "src/reposeed/templates/scripts/base/check.py",
+    "src/reposeed/templates/scripts/base/fix.py",
+    "src/reposeed/templates/scripts/web/check.py",
+    "src/reposeed/templates/scripts/web/fix.py",
+    "src/reposeed/templates/scripts/game/check.py",
+    "src/reposeed/templates/scripts/game/fix.py",
 ]
 typeCheckingMode = "strict"
 pythonVersion = "3.10"

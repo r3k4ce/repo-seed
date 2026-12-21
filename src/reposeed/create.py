@@ -21,7 +21,14 @@ from reposeed.naming import (
     project_name,
 )
 from reposeed.profiles import PIN_PACKAGES, PROFILES, Profile, UvAdd
-from reposeed.render import TemplateError, append_file, read_template, render, write_file
+from reposeed.render import (
+    TemplateError,
+    append_file,
+    normalize_lf,
+    read_template,
+    render,
+    write_file,
+)
 from reposeed.rollback import MARKER_NAME, RollbackTracker, cleanup_incomplete
 from reposeed.tools import CommandError, Runner, SetupError, require_node, require_uv
 from reposeed.versions import VersionsError, bundled_versions
@@ -34,6 +41,9 @@ CleanupStatus = Literal["cleaned", "kept", "failed"]
 # Folders of the split layout, relative to the project root.
 BACKEND = "backend"
 FRONTEND = "frontend"
+
+# Shared runner helper rendered into scripts/check.py and scripts/fix.py.
+SCRIPT_RUNNER_TEMPLATE = "scripts/_runner.py"
 
 # Maximum number of blocking entries shown when refusing a non-empty folder.
 _MAX_SAMPLE_ENTRIES = 5
@@ -164,6 +174,7 @@ def _context(
         "PYTHON_VERSION": options.python,
         "RUFF_TARGET": ruff_target,
         "TYPE_MODE": options.type_mode,
+        "SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n"),
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
     context.update(profile.template_context)
