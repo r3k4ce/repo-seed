@@ -90,7 +90,7 @@ uv run scripts/check.py
 ```
 
 You can also create an empty folder yourself, `cd` into it, and run `reposeed` with no arguments.
-Defaults to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
+In an interactive terminal with no flags, `reposeed` walks you through choosing a project name, profile, Python version, Pyright mode, and optional toggles (press Enter to accept any shown default). Pass `--defaults` or `--no-input`—or any explicit flag—for non-interactive and scripted runs, which default to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
 
 ## Demo
 
@@ -192,7 +192,9 @@ Run `reposeed` with a target folder path, or with no path inside an empty folder
 
 ```bash
 reposeed my-app
-reposeed
+reposeed                              # interactive setup wizard in a terminal
+reposeed --defaults                   # non-interactive with default options
+reposeed --no-input                   # non-interactive alias for --defaults
 reposeed my-app --profile desktop
 reposeed --name custom-name --profile web
 reposeed my-game --profile game --python 3.13 --type-mode standard
@@ -211,6 +213,8 @@ Arguments and options (the same on every OS):
 * `--no-github-actions`: skip GitHub Actions workflow generation.
 * `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
 * `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths.
+* `--defaults`: use default options without interactive prompts.
+* `--no-input`: disable interactive prompts and use default options.
 * `--version`: print the RepoSeed version.
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 import reposeed.create
-from reposeed.cli import Options, main, parse_args
+from reposeed.cli import Options, _is_interactive, main, parse_args
 from reposeed.create import ScaffoldError
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
@@ -425,3 +425,284 @@ def test_main_prints_command_error_tail_cp1252_stderr(
     assert "error: 'npm install' failed with exit code 1\n" in decoded
     assert "  failed ? ?\n" in decoded
     assert f"Cleaned up partial project directory: {Path('/work/my-app')}\n" in decoded
+
+
+def _set_tty(monkeypatch: pytest.MonkeyPatch, *, stdin: bool, stdout: bool) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: stdin)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: stdout)
+
+
+@pytest.mark.parametrize(
+    ("stdin_tty", "stdout_tty", "expected"),
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ],
+)
+def test_is_interactive(
+    monkeypatch: pytest.MonkeyPatch,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    expected: bool,
+) -> None:
+    _set_tty(monkeypatch, stdin=stdin_tty, stdout=stdout_tty)
+    assert _is_interactive() is expected
+
+
+@pytest.mark.parametrize("flag", ["--defaults", "--no-input"])
+def test_parse_args_bypass_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    assert parse_args([flag]) == Options(
+        name="demo",
+        python="3.12",
+        type_mode="strict",
+        profile="base",
+        no_git=False,
+        no_install_hooks=False,
+        no_github_actions=False,
+        target=None,
+        keep_on_error=False,
+        force=False,
+        name_from_cwd=True,
+    )
+
+
+def test_help_lists_non_interactive_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        parse_args(["-h"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert "--defaults" in out
+    assert "--no-input" in out
+
+
+def test_main_tty_accepts_defaults_on_empty_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = tmp_path / "My App"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    answers = iter(["", "", "", "", "", "", "", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert seen == [
+        Options(
+            name="My App",
+            python="3.12",
+            type_mode="strict",
+            profile="base",
+            no_git=False,
+            no_install_hooks=False,
+            no_github_actions=False,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
+        )
+    ]
+    out = capsys.readouterr().out
+    for profile_name, spec in PROFILES.items():
+        assert profile_name in out
+        assert spec.summary in out
+    assert "Summary:" in out
+
+
+def test_main_tty_custom_selections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "starter"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    answers = iter(["my-web", "WEB", "3.13", "STRICT", "n", "no", "N", "yes"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert seen == [
+        Options(
+            name="my-web",
+            python="3.13",
+            type_mode="strict",
+            profile="web",
+            no_git=True,
+            no_install_hooks=True,
+            no_github_actions=True,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
+        )
+    ]
+
+
+def test_main_tty_reprompts_on_invalid_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = tmp_path / "retry-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    answers = iter(
+        [
+            "",  # name -> default
+            "invalid-profile",  # invalid profile
+            "desktop",  # valid profile
+            "not-a-version",  # invalid python
+            "3.11",  # valid python
+            "loose",  # invalid type mode
+            "basic",  # valid type mode
+            "maybe",  # invalid bool for git
+            "y",  # valid git
+            "",  # hooks -> default
+            "",  # github actions -> default
+            "",  # confirm -> default (yes)
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert seen == [
+        Options(
+            name="retry-app",
+            python="3.11",
+            type_mode="basic",
+            profile="desktop",
+            no_git=False,
+            no_install_hooks=False,
+            no_github_actions=False,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "Invalid choice 'invalid-profile'. Choose one of: base, desktop, web, game." in out
+    assert "Invalid Python version 'not-a-version'." in out
+    assert "Invalid choice 'loose'. Choose one of: off, basic, standard, strict." in out
+    assert "Please answer 'y' or 'n'." in out
+
+
+def test_main_tty_abort_on_decline_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = tmp_path / "cancel-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    answers = iter(["", "", "", "", "", "", "", "n"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise AssertionError("create must not run")
+
+    monkeypatch.setattr(reposeed.create, "create", unexpected_create)
+
+    assert main([]) == 130
+    captured = capsys.readouterr()
+    assert "Aborted." in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--defaults"],
+        ["--no-input"],
+        ["--profile", "web"],
+        ["--profile", "base"],
+        ["--no-git"],
+        ["--name", "demo"],
+    ],
+)
+def test_main_tty_skips_prompts_for_bypass_or_explicit_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+) -> None:
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    def unexpected_input(_prompt: str = "") -> str:
+        raise AssertionError("input must not be called")
+
+    monkeypatch.setattr("builtins.input", unexpected_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main(argv) == 0
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    ("stdin_tty", "stdout_tty"),
+    [(False, True), (True, False), (False, False)],
+)
+def test_main_non_tty_skips_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> None:
+    _set_tty(monkeypatch, stdin=stdin_tty, stdout=stdout_tty)
+
+    def unexpected_input(_prompt: str = "") -> str:
+        raise AssertionError("input must not be called")
+
+    monkeypatch.setattr("builtins.input", unexpected_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), EOFError()], ids=["sigint", "eof"])
+def test_main_tty_cancel_during_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+) -> None:
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    def cancelled_input(_prompt: str = "") -> str:
+        raise error
+
+    monkeypatch.setattr("builtins.input", cancelled_input)
+
+    def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise AssertionError("create must not run")
+
+    monkeypatch.setattr(reposeed.create, "create", unexpected_create)
+
+    assert main([]) == 130
+    captured = capsys.readouterr()
+    assert "incomplete" not in captured.err.lower()
+    assert captured.err == ""

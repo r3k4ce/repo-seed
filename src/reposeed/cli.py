@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from reposeed import __version__
 from reposeed.profiles import PROFILES
+from reposeed.prompt import prompt_options
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
@@ -17,6 +18,9 @@ if TYPE_CHECKING:
     from reposeed.create import ScaffoldError
 
 TYPE_MODES = ("off", "basic", "standard", "strict")
+DEFAULT_PYTHON = "3.12"
+DEFAULT_TYPE_MODE = "strict"
+DEFAULT_PROFILE = "base"
 
 
 @dataclass(frozen=True)
@@ -68,18 +72,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--name", help="Project name. Defaults to the target directory name.")
     parser.add_argument(
-        "--python", default="3.12", help="Python version for uv init. Defaults to 3.12."
+        "--python",
+        default=None,
+        help=f"Python version for uv init. Defaults to {DEFAULT_PYTHON}.",
     )
     parser.add_argument(
         "--type-mode",
         choices=TYPE_MODES,
-        default="strict",
+        default=None,
         help="Pyright type-checking strictness (from off to strict). Defaults to strict.",
     )
     parser.add_argument(
         "--profile",
         choices=tuple(PROFILES),
-        default="base",
+        default=None,
         help="Scaffold profile (see profiles below). Defaults to base.",
     )
     parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
@@ -103,35 +109,75 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Clean up leftover scaffold files and overwrite existing project paths.",
     )
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Use default options without interactive prompts.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive prompts and use default options.",
+    )
     parser.add_argument("--version", action="version", version=f"reposeed {__version__}")
     return parser
 
 
-def parse_args(argv: Sequence[str] | None = None) -> Options:
-    namespace = _parser().parse_args(argv)
+def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options:
     name: str | None = namespace.name
     raw_target: str | None = namespace.target
     target = Path(raw_target) if raw_target is not None else None
     if name is not None:
         resolved_name = name
     elif target is not None:
-        resolved_target = target if target.is_absolute() else Path.cwd() / target
+        resolved_target = target if target.is_absolute() else cwd / target
         resolved_name = resolved_target.resolve().name
     else:
-        resolved_name = Path.cwd().name
+        resolved_name = cwd.name
+    python: str | None = namespace.python
+    type_mode: str | None = namespace.type_mode
+    profile: str | None = namespace.profile
     return Options(
         name=resolved_name,
-        python=namespace.python,
-        type_mode=namespace.type_mode,
-        profile=namespace.profile,
-        no_git=namespace.no_git,
-        no_install_hooks=namespace.no_install_hooks,
-        no_github_actions=namespace.no_github_actions,
+        python=python if python is not None else DEFAULT_PYTHON,
+        type_mode=type_mode if type_mode is not None else DEFAULT_TYPE_MODE,
+        profile=profile if profile is not None else DEFAULT_PROFILE,
+        no_git=bool(namespace.no_git),
+        no_install_hooks=bool(namespace.no_install_hooks),
+        no_github_actions=bool(namespace.no_github_actions),
         target=target,
-        keep_on_error=namespace.keep_on_error,
-        force=namespace.force,
+        keep_on_error=bool(namespace.keep_on_error),
+        force=bool(namespace.force),
         name_from_cwd=name is None,
     )
+
+
+def _should_prompt(namespace: argparse.Namespace) -> bool:
+    if namespace.defaults or namespace.no_input:
+        return False
+    return not any(
+        (
+            namespace.target is not None,
+            namespace.name is not None,
+            namespace.python is not None,
+            namespace.type_mode is not None,
+            namespace.profile is not None,
+            namespace.no_git,
+            namespace.no_install_hooks,
+            namespace.no_github_actions,
+            namespace.keep_on_error,
+            namespace.force,
+        )
+    )
+
+
+def _is_interactive() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def parse_args(argv: Sequence[str] | None = None) -> Options:
+    namespace = _parser().parse_args(argv)
+    return _options_from_namespace(namespace, Path.cwd())
 
 
 def _write_stderr(text: str) -> None:
@@ -210,9 +256,16 @@ def _report_scaffold_error(failure: "ScaffoldError") -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
-        options = parse_args(argv)
+        namespace = _parser().parse_args(argv)
         cwd, home = Path.cwd(), Path.home()
-    except KeyboardInterrupt:
+        options = _options_from_namespace(namespace, cwd)
+        if _should_prompt(namespace) and _is_interactive():
+            prompted = prompt_options(options, TYPE_MODES)
+            if prompted is None:
+                print("Aborted.")
+                return 130
+            options = prompted
+    except (KeyboardInterrupt, EOFError):
         return 130
     except OSError as error:
         return _fail(1, error)
