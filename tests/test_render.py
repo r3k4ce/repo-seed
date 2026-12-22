@@ -3,8 +3,17 @@ from pathlib import Path
 
 import pytest
 
+from reposeed.create import SCRIPT_RUNNER_TEMPLATE
 from reposeed.profiles import PROFILES, playwright_context
-from reposeed.render import TemplateError, append_file, read_template, render, write_file
+from reposeed.render import (
+    TemplateError,
+    UnsafePathError,
+    append_file,
+    normalize_lf,
+    read_template,
+    render,
+    write_file,
+)
 from reposeed.versions import bundled_versions
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "src" / "reposeed" / "templates"
@@ -44,6 +53,7 @@ def _full_context() -> dict[str, str]:
         "TYPE_MODE": "strict",
         "INITIAL_VERSION": "0.0.0",
         "NPM_INITIAL_VERSION": "0.0.0",
+        "SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n"),
     }
     versions = bundled_versions()
     context.update({f"PIN_{key}": value for key, value in versions.items()})
@@ -61,6 +71,12 @@ def _full_context() -> dict[str, str]:
         ("web/README.md", "README_EXTRA_SETUP"),
         ("web/tsconfig.app.json", "TSCONFIG_JSX_OPTION"),
         ("web/ci.yml", "CI_FRONTEND_TEST_STEPS"),
+        ("scripts/base/check.py", "SCRIPT_RUNNER"),
+        ("scripts/base/fix.py", "SCRIPT_RUNNER"),
+        ("scripts/web/check.py", "SCRIPT_RUNNER"),
+        ("scripts/web/fix.py", "SCRIPT_RUNNER"),
+        ("scripts/game/check.py", "SCRIPT_RUNNER"),
+        ("scripts/game/fix.py", "SCRIPT_RUNNER"),
     ],
 )
 def test_render_missing_profile_slot_raises(template: str, slot_key: str) -> None:
@@ -137,3 +153,103 @@ def test_append_file_missing_file_behaves_like_write(tmp_path: Path) -> None:
     target = tmp_path / "x" / "f.txt"
     append_file(target, "\n\nb\r\n\n")
     assert target.read_bytes() == b"b\n"
+
+
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+
+def test_write_file_rejects_file_symlink(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("canary\n", encoding="utf-8")
+    root = tmp_path / "repo"
+    root.mkdir()
+    link = root / ".editorconfig"
+    _symlink_or_skip(link, outside)
+
+    with pytest.raises(UnsafePathError):
+        write_file(link, "overwritten\n", root=root)
+    with pytest.raises(UnsafePathError):
+        write_file(link, "overwritten\n")
+    assert outside.read_text(encoding="utf-8") == "canary\n"
+
+
+def test_write_file_rejects_broken_symlink(tmp_path: Path) -> None:
+    outside = tmp_path / "missing.txt"
+    root = tmp_path / "repo"
+    root.mkdir()
+    link = root / ".editorconfig"
+    _symlink_or_skip(link, outside)
+
+    with pytest.raises(UnsafePathError):
+        write_file(link, "created\n", root=root)
+    assert not outside.exists()
+
+
+def test_write_file_rejects_directory_symlink(tmp_path: Path) -> None:
+    outside_dir = tmp_path / "outside_scripts"
+    outside_dir.mkdir()
+    root = tmp_path / "repo"
+    root.mkdir()
+    _symlink_or_skip(root / "scripts", outside_dir, target_is_directory=True)
+
+    with pytest.raises(UnsafePathError):
+        write_file(root / "scripts" / "sub" / "check.py", "print('hi')\n", root=root)
+    assert list(outside_dir.iterdir()) == []
+
+
+def test_write_file_rejects_path_outside_root(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    escaped = root / ".." / "escaped.txt"
+
+    with pytest.raises(UnsafePathError):
+        write_file(escaped, "nope\n", root=root)
+    assert not (tmp_path / "escaped.txt").exists()
+
+
+def test_append_file_rejects_symlinks_and_escape(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("canary\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    missing = tmp_path / "missing.txt"
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    file_link = root / ".gitignore"
+    broken_link = root / "broken.txt"
+    dir_link = root / "scripts"
+    _symlink_or_skip(file_link, outside)
+    _symlink_or_skip(broken_link, missing)
+    _symlink_or_skip(dir_link, outside_dir, target_is_directory=True)
+
+    with pytest.raises(UnsafePathError):
+        append_file(file_link, "extra\n", root=root)
+    with pytest.raises(UnsafePathError):
+        append_file(broken_link, "extra\n", root=root)
+    with pytest.raises(UnsafePathError):
+        append_file(dir_link / "check.py", "extra\n", root=root)
+    with pytest.raises(UnsafePathError):
+        append_file(root / ".." / "escape.txt", "extra\n", root=root)
+
+    assert outside.read_text(encoding="utf-8") == "canary\n"
+    assert not missing.exists()
+    assert list(outside_dir.iterdir()) == []
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_write_file_allows_regular_file_under_symlinked_root_ancestor(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link_parent"
+    _symlink_or_skip(link_parent, real_parent, target_is_directory=True)
+
+    root = link_parent / "repo"
+    root.mkdir()
+    target = root / "scripts" / "check.py"
+    write_file(target, "print('ok')\n", root=root)
+    assert target.read_text(encoding="utf-8") == "print('ok')\n"

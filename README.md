@@ -208,9 +208,11 @@ Arguments and options (the same on every OS):
 * `--python`: Python version for `uv init`. Defaults to `3.12`.
 * `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `strict`.
 * `--profile`: scaffold profile: `base`, `desktop`, `web`, or `game`. Defaults to `base`.
-* `--no-git`: skip git initialization.
-* `--no-install-hooks`: skip pre-commit and pre-push hook installation.
-* `--no-github-actions`: skip GitHub Actions workflow generation.
+* `--no-git` / `--git`: skip or enable git initialization.
+* `--no-install-hooks` / `--install-hooks`: skip or enable pre-commit and pre-push hook installation.
+* `--no-github-actions` / `--github-actions`: skip or enable GitHub Actions workflow generation.
+* `--config PATH`: load default options from a JSON config file instead of the user config file.
+* `--no-config`: ignore the default user config file.
 * `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
 * `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths.
 * `--defaults`: use default options without interactive prompts.
@@ -219,6 +221,32 @@ Arguments and options (the same on every OS):
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are
 not accepted.
+
+### Configuration and environment variables
+
+Repeat users can save preferred defaults in a JSON config file:
+
+* **Linux:** `$XDG_CONFIG_HOME/reposeed/config.json` (fallback `~/.config/reposeed/config.json`)
+* **Windows:** `%APPDATA%\reposeed\config.json`
+
+Supported keys:
+
+```json
+{
+  "profile": "desktop",
+  "python": "3.13",
+  "type_mode": "standard",
+  "no_git": false,
+  "no_install_hooks": false,
+  "no_github_actions": false
+}
+```
+
+Project-specific fields (`name`, `target`, `force`, `dry_run`, `keep_on_error`) are not allowed in config files.
+
+Options can also be set via environment variables: `REPOSEED_PROFILE`, `REPOSEED_PYTHON`, `REPOSEED_TYPE_MODE`, `REPOSEED_NO_GIT`, `REPOSEED_NO_INSTALL_HOOKS`, and `REPOSEED_NO_GITHUB_ACTIONS` (booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`).
+
+Values resolve in strict precedence order: **CLI flags > `REPOSEED_*` environment variables > config file (`--config PATH` or user config, unless `--no-config` is set) > built-in defaults**. When running bare `reposeed` in an interactive terminal, prompts are pre-filled with the resolved defaults.
 
 ## Profile structures
 

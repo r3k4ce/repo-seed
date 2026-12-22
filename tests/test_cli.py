@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -6,6 +7,7 @@ import pytest
 import reposeed.cli
 import reposeed.create
 from reposeed.cli import Options, _is_interactive, main, parse_args
+from reposeed.config import ConfigError
 from reposeed.create import ScaffoldError
 from reposeed.profiles import PROFILES
 from reposeed.render import TemplateError
@@ -103,6 +105,13 @@ def test_parse_args_profiles(profile: str) -> None:
     assert parse_args(["--profile", profile]).profile == profile
 
 
+def test_parse_args_skip_if_exists() -> None:
+    assert parse_args([]).skip_if_exists is False
+    options = parse_args(["--skip-if-exists"])
+    assert options.skip_if_exists is True
+    assert options.force is False
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -112,6 +121,11 @@ def test_parse_args_profiles(profile: str) -> None:
         ["--bogus"],
         ["--prof", "web"],
         ["--playwright", "--no-playwright"],
+        ["--git", "--no-git"],
+        ["--install-hooks", "--no-install-hooks"],
+        ["--github-actions", "--no-github-actions"],
+        ["--config", "preset.json", "--no-config"],
+        ["--force", "--skip-if-exists"],
         ["a", "b"],
     ],
 )
@@ -135,10 +149,16 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "target" in out
     assert "--no-github-actions" in out
+    assert "--git" in out
+    assert "--install-hooks" in out
+    assert "--github-actions" in out
+    assert "--config" in out
+    assert "--no-config" in out
     assert "--playwright" in out
     assert "--no-playwright" in out
     assert "--keep-on-error" in out
     assert "--force" in out
+    assert "--skip-if-exists" in out
     assert "--dry-run" in out
     assert "--profile {base,desktop,web,game}" in out
     assert "Pyright type-checking strictness (from off to strict)." in out
@@ -722,9 +742,14 @@ def test_main_tty_abort_on_decline_confirmation(
         ["--profile", "web"],
         ["--profile", "base"],
         ["--no-git"],
+        ["--git"],
+        ["--install-hooks"],
+        ["--github-actions"],
+        ["--no-config"],
         ["--playwright"],
         ["--no-playwright"],
         ["--version-format", "0.0"],
+        ["--skip-if-exists"],
         ["--name", "demo"],
     ],
 )
@@ -791,3 +816,249 @@ def test_main_tty_cancel_during_prompts(
     captured = capsys.readouterr()
     assert "incomplete" not in captured.err.lower()
     assert captured.err == ""
+
+
+def test_parse_args_uses_user_default_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "my-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+
+    xdg = tmp_path / "xdg"
+    config_file = xdg / "reposeed" / "config.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        json.dumps(
+            {
+                "profile": "desktop",
+                "python": "3.13",
+                "type_mode": "standard",
+                "no_git": True,
+                "no_install_hooks": True,
+                "no_github_actions": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("APPDATA", str(xdg))
+
+    options = parse_args([])
+    assert options.profile == "desktop"
+    assert options.python == "3.13"
+    assert options.type_mode == "standard"
+    assert options.no_git is True
+    assert options.no_install_hooks is True
+    assert options.no_github_actions is True
+
+
+def test_parse_args_full_precedence_and_positive_boolean_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "my-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+
+    preset = tmp_path / "team.json"
+    preset.write_text(
+        json.dumps(
+            {
+                "profile": "desktop",
+                "python": "3.11",
+                "type_mode": "off",
+                "no_git": True,
+                "no_install_hooks": True,
+                "no_github_actions": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REPOSEED_PROFILE", "web")
+    monkeypatch.setenv("REPOSEED_PYTHON", "3.13")
+    monkeypatch.setenv("REPOSEED_NO_GIT", "true")
+    monkeypatch.setenv("REPOSEED_NO_INSTALL_HOOKS", "true")
+
+    options = parse_args(
+        [
+            "--config",
+            str(preset),
+            "--profile",
+            "game",
+            "--git",
+            "--install-hooks",
+            "--github-actions",
+        ]
+    )
+    # CLI wins over env and config
+    assert options.profile == "game"
+    assert options.no_git is False
+    assert options.no_install_hooks is False
+    assert options.no_github_actions is False
+    # Env wins over config
+    assert options.python == "3.13"
+    # Config wins over built-in default
+    assert options.type_mode == "off"
+
+
+def test_parse_args_explicit_config_ignores_malformed_user_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xdg = tmp_path / "xdg"
+    broken_user_config = xdg / "reposeed" / "config.json"
+    broken_user_config.parent.mkdir(parents=True)
+    broken_user_config.write_text("{broken json", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("APPDATA", str(xdg))
+
+    explicit = tmp_path / "explicit.json"
+    explicit.write_text(json.dumps({"profile": "web"}), encoding="utf-8")
+
+    options = parse_args(["--config", str(explicit)])
+    assert options.profile == "web"
+
+
+def test_parse_args_no_config_ignores_malformed_user_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xdg = tmp_path / "xdg"
+    broken_user_config = xdg / "reposeed" / "config.json"
+    broken_user_config.parent.mkdir(parents=True)
+    broken_user_config.write_text("{broken json", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("APPDATA", str(xdg))
+
+    options = parse_args(["--no-config"])
+    assert options.profile == "base"
+    assert options.python == "3.12"
+    assert options.type_mode == "strict"
+
+
+def test_parse_args_relative_config_path_resolves_from_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    preset = tmp_path / "preset.json"
+    preset.write_text(json.dumps({"python": "3.13"}), encoding="utf-8")
+    assert parse_args(["--config", "preset.json"]).python == "3.13"
+
+
+def test_parse_args_invalid_config_raises_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="Config file not found"):
+        parse_args(["--config", str(tmp_path / "missing.json")])
+
+
+def test_main_tty_seeds_interactive_prompts_from_config_and_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "seeded-app"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    xdg = tmp_path / "xdg"
+    config_file = xdg / "reposeed" / "config.json"
+    config_file.parent.mkdir(parents=True)
+    config_file.write_text(
+        json.dumps(
+            {
+                "profile": "desktop",
+                "python": "3.13",
+                "type_mode": "standard",
+                "no_git": True,
+                "no_install_hooks": True,
+                "no_github_actions": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("APPDATA", str(xdg))
+    monkeypatch.setenv("REPOSEED_NO_GITHUB_ACTIONS", "true")
+
+    prompts: list[str] = []
+    answers = iter(["", "", "", "", "", "", "", "", ""])
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert seen == [
+        Options(
+            name="seeded-app",
+            python="3.13",
+            type_mode="standard",
+            profile="desktop",
+            no_git=True,
+            no_install_hooks=True,
+            no_github_actions=True,
+            target=None,
+            keep_on_error=False,
+            force=False,
+            name_from_cwd=True,
+        )
+    ]
+    assert any("[desktop]" in p for p in prompts)
+    assert any("[3.13]" in p for p in prompts)
+    assert any("[standard]" in p for p in prompts)
+    assert any("Initialize git repository? [y/N]" in p for p in prompts)
+    assert any("Install pre-commit hooks? [y/N]" in p for p in prompts)
+    assert any("Generate GitHub Actions workflow? [y/N]" in p for p in prompts)
+
+
+def test_main_config_flag_skips_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+    preset = tmp_path / "team.json"
+    preset.write_text(json.dumps({"profile": "desktop"}), encoding="utf-8")
+
+    def unexpected_input(_prompt: str = "") -> str:
+        raise AssertionError("input must not be called")
+
+    monkeypatch.setattr("builtins.input", unexpected_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main(["--config", str(preset)]) == 0
+    assert seen[0].profile == "desktop"
+
+
+@pytest.mark.parametrize(
+    ("argv", "env", "expected_error"),
+    [
+        (["--config", "missing.json"], {}, "Config file not found"),
+        ([], {"REPOSEED_PROFILE": "bogus"}, "REPOSEED_PROFILE"),
+        ([], {"REPOSEED_NO_GIT": "maybe"}, "REPOSEED_NO_GIT"),
+    ],
+    ids=["missing-config", "invalid-env-profile", "invalid-env-bool"],
+)
+def test_main_reports_config_errors_before_scaffolding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    env: dict[str, str],
+    expected_error: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise AssertionError("create must not run")
+
+    monkeypatch.setattr(reposeed.create, "create", unexpected_create)
+
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: ")
+    assert expected_error in captured.err
+    assert "Traceback" not in captured.err

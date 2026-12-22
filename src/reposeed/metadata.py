@@ -1,7 +1,10 @@
 """Scaffold metadata persisted in ``.reposeed.json``."""
 
+import errno
 import json
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +24,72 @@ _PIN_TOKEN = re.compile(r"__PIN_([A-Z][A-Z0-9_]*)__")
 
 class MetadataError(ValueError):
     """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
+
+
+class UnsafePathError(OSError):
+    """Raised when a repository path traverses a symlink or escapes the root."""
+
+
+def _validate_contained_path(root_real: Path, rel_path: str | Path) -> Path | None:
+    """Validate ``rel_path`` under ``root_real``, rejecting symlinks and escapes.
+
+    Returns the resolved regular file path, or ``None`` if the target does not exist
+    or is not a regular file.
+    """
+    rel = Path(rel_path)
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
+
+    current = root_real
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.")
+
+    if not current.is_file():
+        return None
+
+    try:
+        resolved = current.resolve(strict=True)
+    except FileNotFoundError:
+        return None
+
+    if not resolved.is_relative_to(root_real):
+        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
+    return resolved
+
+
+def read_contained_bytes(root_real: Path, rel_path: str | Path) -> bytes | None:
+    """Read raw bytes of ``rel_path`` under ``root_real`` without following symlinks.
+
+    Returns ``None`` if the path does not exist or is not a regular file.
+    Raises ``UnsafePathError`` if any relative path component is a symlink or if
+    the resolved path escapes ``root_real``.
+    """
+    resolved = _validate_contained_path(root_real, rel_path)
+    if resolved is None:
+        return None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.") from error
+        raise
+
+    try:
+        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+
+    if not is_reg:
+        os.close(fd)
+        return None
+
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
 
 
 @dataclass(frozen=True)
@@ -103,7 +172,7 @@ def write_metadata(
 ) -> None:
     """Write ``.reposeed.json`` at ``root`` using normalized UTF-8 LF output."""
     metadata = build_metadata(profile, options, versions)
-    write_file(root / METADATA_FILE, format_metadata(metadata))
+    write_file(root / METADATA_FILE, format_metadata(metadata), root=root)
 
 
 def _require_str(mapping: Mapping[str, object], key: str, *, non_empty: bool = True) -> str:
@@ -138,16 +207,23 @@ def _read_metadata_dict(root: Path) -> dict[str, object]:
     if not root.is_dir():
         raise MetadataError(f"Not a directory: {root}")
 
-    path = root / METADATA_FILE
-    if not path.is_file():
+    try:
+        root_real = root.resolve(strict=True)
+        raw_bytes = read_contained_bytes(root_real, METADATA_FILE)
+    except UnsafePathError as error:
+        raise MetadataError(str(error)) from error
+    except OSError as error:
+        raise MetadataError(f"Could not read {METADATA_FILE}: {error}") from error
+
+    if raw_bytes is None:
         raise MetadataError(
             f"Missing {METADATA_FILE} in {root}. "
             "Run this command inside a RepoSeed-generated repository."
         )
 
     try:
-        raw_text = path.read_text(encoding="utf-8")
-    except OSError as error:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
         raise MetadataError(f"Could not read {METADATA_FILE}: {error}") from error
 
     try:

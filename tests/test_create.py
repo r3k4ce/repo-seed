@@ -12,9 +12,10 @@ import pytest
 import reposeed.create
 import reposeed.rollback
 from reposeed.cli import Options, main
-from reposeed.create import ScaffoldError, create
+from reposeed.create import SCRIPT_RUNNER_TEMPLATE, ScaffoldError, create
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.profiles import PIN_PACKAGES, PROFILES
-from reposeed.render import TemplateError, read_template
+from reposeed.render import TemplateError, UnsafePathError, normalize_lf, read_template, render
 from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
@@ -165,8 +166,10 @@ def test_base_files(tmp_path: Path) -> None:
     readme = (project / "README.md").read_text(encoding="utf-8")
     assert readme.startswith("# demo-app\n")
     assert "Source code lives in src/demo_app/." in readme
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/base/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/base/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/base/check.py",
     )
     assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
         "scripts/base/dev.py"
@@ -565,7 +568,9 @@ def test_web_files(tmp_path: Path) -> None:
     )
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
-    assert '"lint:fix": "eslint . --fix",' in package
+    assert '"build": "tsc -b && vite build",' in package
+    assert '"build:bundle": "vite build",' in package
+    assert '"lint:fix": "eslint . --fix --max-warnings=0",' in package
     assert f'"node": ">={VERSIONS["NODE_MIN"]}"' in package
     assert f'"react": "{VERSIONS["NPM_REACT"]}",' in package
     assert '<script type="module" src="/src/main.tsx"></script>' in (
@@ -579,8 +584,10 @@ def test_web_files(tmp_path: Path) -> None:
     assert "Backend source lives in backend/src/demo_app_backend/." in readme
     assert "uv --directory backend run uvicorn demo_app_backend.main:app --reload" in readme
     assert "playwright" not in readme
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/web/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/web/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/web/check.py",
     )
     assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
         "scripts/web/dev.py"
@@ -724,8 +731,10 @@ def test_game_files(tmp_path: Path) -> None:
     assert "Frontend typecheck" in ci
     assert "uv run scripts/sync_api_types.py --check" in ci
     assert ci.index("npm run lint") < ci.index("npm run typecheck") < ci.index("npm run test:e2e")
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/game/check.py",
     )
 
 
@@ -1516,12 +1525,12 @@ def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.Mon
     real_write = reposeed.create.write_file
     calls = 0
 
-    def flaky_write(path: Path, text: str) -> None:
+    def flaky_write(path: Path, text: str, *, root: Path | None = None) -> None:
         nonlocal calls
         calls += 1
         if calls == 3:
             raise OSError("disk full")
-        real_write(path, text)
+        real_write(path, text, root=root)
 
     monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
     runner = FakeRunner(project)
@@ -1815,8 +1824,8 @@ def test_create_skips_redundant_final_sync_before_commit(
 
     monkeypatch.setattr(RollbackTracker, "sync", counting_sync)
     _create(BASE, project)
-    # _init_python + 2 uv_adds + _write_files + _install_frontend = 5 (no 6th sync after hooks).
-    assert sync_calls == 5
+    # _init_python + 2 uv_adds + _write_files = 4 (no 5th sync after hooks).
+    assert sync_calls == 4
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))
@@ -2240,11 +2249,16 @@ def test_web_with_playwright_installs_and_wires_e2e(tmp_path: Path) -> None:
     assert "npm run test" in ci
     assert "npm run test:e2e" in ci
 
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/check.py"
+    script_runner = normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/check.py"),
+        {"SCRIPT_RUNNER": script_runner},
+        source="scripts/game/check.py",
     )
-    assert (project / "scripts/fix.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/fix.py"
+    assert (project / "scripts/fix.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/fix.py"),
+        {"SCRIPT_RUNNER": script_runner},
+        source="scripts/game/fix.py",
     )
 
 
@@ -2300,3 +2314,241 @@ def test_dry_run_web_with_playwright_includes_chromium(
     assert "  [frontend] npm exec playwright install chromium" in out
     assert "  [write] frontend/playwright.config.ts" in out
     assert "  [write] frontend/tests/web-smoke.spec.ts" in out
+
+
+def test_skip_if_exists_preserves_existing_repo_files_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    (project / ".git").mkdir()
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (project / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (project / "README.md").write_text("# Existing Repo\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# custom ignore\nsecrets.txt\n", encoding="utf-8")
+    (project / ".python-version").write_text("3.12.5\n", encoding="utf-8")
+
+    _create(replace(BASE, skip_if_exists=True), project)
+
+    assert not (project / MARKER_NAME).exists()
+    assert (project / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "MIT License\n"
+    assert (project / "README.md").read_text(encoding="utf-8") == "# Existing Repo\n"
+    assert (project / ".gitignore").read_text(encoding="utf-8") == "# custom ignore\nsecrets.txt\n"
+    assert (project / ".python-version").read_text(encoding="utf-8") == "3.12.5\n"
+
+    pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.startswith('[project]\nname = "demo-app"\n')
+    assert "[tool.ruff]\n" in pyproject
+    assert "[tool.pyright]\n" in pyproject
+    assert (project / "src/demo_app/__init__.py").read_text(encoding="utf-8") == (
+        'def project_name() -> str:\n    return "demo-app"\n'
+    )
+    assert (project / "tests/test_smoke.py").is_file()
+    assert (project / "scripts/check.py").is_file()
+
+    out = capsys.readouterr().out
+    assert "Skipping existing file: README.md" in out
+    assert "Skipping existing file: .gitignore" in out
+    assert "Skipping existing file: pyproject.toml" not in out
+    assert "Skipping existing file: src/demo_app/__init__.py" not in out
+
+
+def test_skip_if_exists_web_preserves_files_and_skips_git_init(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    (project / ".git").mkdir()
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (project / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+    (project / "README.md").write_text("# Existing Web Repo\n", encoding="utf-8")
+    (project / ".gitignore").write_text("*.log\n", encoding="utf-8")
+
+    runner = _create(replace(WEB, skip_if_exists=True), project)
+
+    assert "git init | ." not in runner.calls
+    assert any("pre-commit install" in call for call in runner.calls)
+    assert not (project / MARKER_NAME).exists()
+    assert (project / ".git" / "HEAD").read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert (project / "LICENSE").read_text(encoding="utf-8") == "Apache-2.0\n"
+    assert (project / "README.md").read_text(encoding="utf-8") == "# Existing Web Repo\n"
+    assert (project / ".gitignore").read_text(encoding="utf-8") == "*.log\n"
+    assert (project / "backend/pyproject.toml").is_file()
+    assert (project / "backend/src/demo_app_backend/__init__.py").is_file()
+    assert (project / "frontend/package.json").is_file()
+
+    out = capsys.readouterr().out
+    assert "Skipping existing file: README.md" in out
+    assert "Skipping existing file: .gitignore" in out
+
+
+def test_skip_if_exists_still_rejects_home_non_dir_and_marker(tmp_path: Path) -> None:
+    # HOME is still rejected.
+    runner = FakeRunner(tmp_path)
+    with pytest.raises(SetupError, match="Refusing to scaffold directly in HOME"):
+        create(replace(BASE, skip_if_exists=True), runner, tmp_path, tmp_path)
+    assert runner.calls == []
+
+    # Non-directory target is still rejected.
+    file_target = tmp_path / "not-a-dir"
+    file_target.write_text("file\n", encoding="utf-8")
+    with pytest.raises(SetupError, match="not a directory"):
+        create(
+            replace(BASE, target=file_target, skip_if_exists=True),
+            FakeRunner(file_target),
+            tmp_path,
+            tmp_path / "home",
+        )
+
+    # Leftover incomplete marker is still rejected.
+    project = _project(tmp_path)
+    (project / MARKER_NAME).write_text('{"created": []}\n', encoding="utf-8")
+    marker_runner = FakeRunner(project)
+    with pytest.raises(SetupError, match=MARKER_NAME):
+        create(replace(BASE, skip_if_exists=True), marker_runner, project, tmp_path / "home")
+    assert marker_runner.calls == []
+
+
+def test_dry_run_skip_if_exists_shows_skip_and_omits_git_init(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project(tmp_path)
+    (project / ".git").mkdir()
+    (project / "README.md").write_text("# Keep me\n", encoding="utf-8")
+    (project / ".gitignore").write_text("secret.env\n", encoding="utf-8")
+
+    runner = _create(replace(BASE, dry_run=True, skip_if_exists=True), project)
+    assert runner.calls == ["uv --version | ."]
+    out = capsys.readouterr().out
+    assert "  [skip] README.md" in out
+    assert "  [skip] .gitignore" in out
+    assert "  [append] pyproject.toml" in out
+    assert "  [write] src/demo_app/__init__.py" in out
+    assert (project / "README.md").read_text(encoding="utf-8") == "# Keep me\n"
+    assert (project / ".gitignore").read_text(encoding="utf-8") == "secret.env\n"
+    assert not (project / "pyproject.toml").exists()
+
+    web_runner = _create(replace(WEB, dry_run=True, skip_if_exists=True), project)
+    assert web_runner.calls == ["uv --version | .", "node --version | ."]
+    web_out = capsys.readouterr().out
+    assert "  [skip] README.md" in web_out
+    assert "  [skip] .gitignore" in web_out
+    assert "  [.] git init" not in web_out
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_skip_if_exists_rollback_on_failure_preserves_preexisting_files(
+    tmp_path: Path, profile: str
+) -> None:
+    project = _project(tmp_path)
+    (project / ".git").mkdir()
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (project / "README.md").write_text("# Existing\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# user rules\n", encoding="utf-8")
+    (project / "notes").mkdir()
+    (project / "notes" / "todo.txt").write_text("keep me\n", encoding="utf-8")
+    before = _snapshot_tree(project)
+
+    fail_on = ("uv", "add") if profile == "base" else ("npm", "install")
+    runner = FailingRunner(project, fail_on=fail_on, error=CommandError(list(fail_on), 1))
+    with pytest.raises(ScaffoldError) as info:
+        create(
+            replace(BASE, profile=profile, skip_if_exists=True),
+            runner,
+            project,
+            tmp_path / "home",
+        )
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cleanup_status == "cleaned"
+    assert not (project / MARKER_NAME).exists()
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_tracker_is_preexisting_and_restore_backups(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    existing = project / "README.md"
+    existing.write_text("original\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+
+    tracker = RollbackTracker(project)
+    tracker.start()
+    tracker.backup(existing)
+
+    new_file = project / "pyproject.toml"
+    new_file.write_text("new\n", encoding="utf-8")
+    existing.write_text("overwritten by uv init\n", encoding="utf-8")
+
+    assert tracker.is_preexisting(existing) is True
+    assert tracker.is_preexisting(new_file) is False
+    assert tracker.is_preexisting(outside) is False
+
+    tracker.restore_backups()
+    assert existing.read_text(encoding="utf-8") == "original\n"
+    assert new_file.read_text(encoding="utf-8") == "new\n"
+
+
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+
+@pytest.mark.parametrize(
+    ("rel_name", "kind"),
+    [
+        (".editorconfig", "file"),
+        (".gitignore", "file"),
+        (METADATA_FILE, "file"),
+        (".editorconfig", "broken"),
+        ("scripts", "dir"),
+    ],
+)
+def test_force_rejects_symlinks_pointing_outside_root(
+    tmp_path: Path, rel_name: str, kind: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = _project(tmp_path)
+
+    canary_file = outside / "canary.txt"
+    outside_dir = outside / "scripts_target"
+    if kind == "file":
+        canary_file.write_text("original canary\n", encoding="utf-8")
+        _symlink_or_skip(project / rel_name, canary_file)
+    elif kind == "broken":
+        _symlink_or_skip(project / rel_name, canary_file)
+    else:
+        outside_dir.mkdir()
+        _symlink_or_skip(project / rel_name, outside_dir, target_is_directory=True)
+
+    options = replace(
+        BASE,
+        force=True,
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, FakeRunner(project), project, tmp_path / "home")
+
+    assert isinstance(info.value.cause, UnsafePathError)
+    assert info.value.cleanup_status == "cleaned"
+    if kind == "file":
+        assert canary_file.read_text(encoding="utf-8") == "original canary\n"
+    elif kind == "broken":
+        assert not canary_file.exists()
+    else:
+        assert list(outside_dir.iterdir()) == []
+
+
+def test_write_metadata_rejects_symlink_pointing_outside_root(tmp_path: Path) -> None:
+    outside = tmp_path / "metadata_canary.json"
+    outside.write_text('{"canary": true}\n', encoding="utf-8")
+    project = _project(tmp_path)
+    _symlink_or_skip(project / METADATA_FILE, outside)
+
+    with pytest.raises(UnsafePathError):
+        write_metadata(project, PROFILES["base"], BASE, VERSIONS)
+    assert outside.read_text(encoding="utf-8") == '{"canary": true}\n'
