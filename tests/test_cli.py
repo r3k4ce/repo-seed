@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import reposeed.cli
 import reposeed.create
 from reposeed.cli import Options, _is_interactive, main, parse_args
 from reposeed.create import ScaffoldError

@@ -1,0 +1,29 @@
+# AGENTS.md
+
+Operational guide for AI coding agents working in this repository.
+
+## Commands
+
+- Fast loop while editing: `uv run scripts/check.py --fast --quiet`
+- Full check before finishing: `uv run scripts/check.py`
+- Auto-fix formatting/lint then check: `uv run scripts/fix.py`
+- Run the app: `uv run scripts/dev.py`
+
+## Directory Map
+
+- `src/demo_app/` — application source code
+- `src/demo_app/config.py` — typed settings loaded via `python-dotenv`
+- `tests/` — pytest suite (relaxed Pyright fixture rules; `src/` and `scripts/` stay strict)
+- `scripts/` — standalone verification and dev runners
+
+## Dependencies & Generated Metadata
+
+- Add dependencies with `uv add <pkg>` or `uv add --dev <pkg>`.
+- Never hand-edit `uv.lock` or `.reposeed.json`.
+
+## Guardrails
+
+- Never add `any`, `cast(Any, ...)`, `as unknown as`, bare `# type: ignore`, bare `# noqa`, `@ts-expect-error`, or `eslint-disable` to silence checks.
+- Never skip, delete, or weaken tests just to get green.
+- Add env vars to `src/demo_app/config.py` and document names in `.env.example` instead of scattering `os.getenv()` calls.
+- Never commit `.env` or real secrets (`detect-secrets` runs on pre-commit).

@@ -1,8 +1,16 @@
 from fastapi import FastAPI
+from pydantic import BaseModel
 
-app = FastAPI(title="demo-app")
+from demo_app_backend.config import settings
+
+app = FastAPI(title=settings.app_name)
+
+
+class HealthResponse(BaseModel):
+    status: str
+    project: str
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "project": "demo-app"}
+def health() -> HealthResponse:
+    return HealthResponse(status="ok", project=settings.app_name)

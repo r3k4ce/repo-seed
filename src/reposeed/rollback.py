@@ -6,6 +6,7 @@ import os
 import stat
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 MARKER_NAME = ".reposeed-incomplete"
 
@@ -112,10 +113,10 @@ def _read_marker_entries(marker: Path) -> list[str]:
         return []
     if not isinstance(data, dict):
         return []
-    created: object = data.get("created")  # type: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    created: object = cast(dict[object, object], data).get("created")
     if not isinstance(created, list):
         return []
-    return [entry for entry in created if isinstance(entry, str)]  # type: ignore[reportUnknownVariableType]
+    return [entry for entry in cast(list[object], created) if isinstance(entry, str)]
 
 
 def _depth_desc_order(paths: Sequence[str]) -> list[str]:

@@ -9,7 +9,8 @@
     "build:bundle": "vite build",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "typecheck": "tsc -b",__PACKAGE_PLAYWRIGHT_SCRIPT__
+    "typecheck": "tsc -b",
+    "knip": "knip",__PACKAGE_PLAYWRIGHT_SCRIPT__
     "preview": "vite preview"
   },
   "engines": {
@@ -22,6 +23,8 @@
     "@eslint/js": "__PIN_NPM_ESLINT_JS__",__PACKAGE_PLAYWRIGHT_DEP__
     "eslint": "__PIN_NPM_ESLINT__",
     "globals": "__PIN_NPM_GLOBALS__",
+    "knip": "__PIN_NPM_KNIP__",
+    "openapi-typescript": "__PIN_NPM_OPENAPI_TYPESCRIPT__",
     "typescript": "__PIN_NPM_TYPESCRIPT__",
     "typescript-eslint": "__PIN_NPM_TYPESCRIPT_ESLINT__",
     "vite": "__PIN_NPM_VITE__"
