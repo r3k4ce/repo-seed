@@ -8,12 +8,15 @@ PIN_PACKAGES: dict[str, str] = {
     "PY_FASTAPI": "fastapi",
     "PY_UVICORN": "uvicorn",
     "PY_PYTHON_DOTENV": "python-dotenv",
+    "PY_PYDANTIC_SETTINGS": "pydantic-settings",
     "PY_PYSIDE6": "PySide6",
     "PY_RUFF": "ruff",
     "PY_PYTEST": "pytest",
     "PY_PYTEST_COV": "pytest-cov",
     "PY_PYRIGHT": "pyright",
     "PY_PRE_COMMIT": "pre-commit",
+    "PY_DETECT_SECRETS": "detect-secrets",  # pragma: allowlist secret
+    "PY_VULTURE": "vulture",
 }
 """Python package name for each ``versions.env`` key that ``uv add`` installs."""
 
@@ -60,7 +63,15 @@ class Profile:
     template_context: tuple[tuple[str, str], ...] = ()
 
 
-DEV_PINS = ("PY_RUFF", "PY_PYTEST", "PY_PYTEST_COV", "PY_PYRIGHT", "PY_PRE_COMMIT")
+DEV_PINS = (
+    "PY_RUFF",
+    "PY_PYTEST",
+    "PY_PYTEST_COV",
+    "PY_PYRIGHT",
+    "PY_PRE_COMMIT",
+    "PY_DETECT_SECRETS",
+    "PY_VULTURE",
+)
 RUNTIME_PINS = ("PY_PYTHON_DOTENV",)
 
 SINGLE_HEADER = (
@@ -72,6 +83,7 @@ ENV_EXAMPLE = FileSpec("common/env.example", ".env.example")
 
 SINGLE_SHARED_FILES = (
     FileSpec("common/init.py", "src/__PACKAGE_NAME__/__init__.py"),
+    FileSpec("base/config.py", "src/__PACKAGE_NAME__/config.py"),
     FileSpec("base/test_smoke.py", "tests/test_smoke.py"),
     FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
     FileSpec("base/editorconfig", ".editorconfig"),
@@ -100,6 +112,7 @@ BASE = Profile(
     files=(
         *SINGLE_SHARED_FILES,
         FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
+        FileSpec("base/AGENTS.md", "AGENTS.md"),
         FileSpec("base/README.md", "README.md"),
     ),
     npm_install=False,
@@ -132,6 +145,7 @@ DESKTOP = replace(
         FileSpec("desktop/main_window.py", "src/__PACKAGE_NAME__/ui/main_window.py"),
         FileSpec("desktop/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
         FileSpec("desktop/test_desktop_smoke.py", "tests/test_desktop_smoke.py"),
+        FileSpec("desktop/AGENTS.md", "AGENTS.md"),
         FileSpec("desktop/README.md", "README.md"),
     ),
     template_context=(
@@ -154,17 +168,20 @@ SPLIT_FRESH_PATHS = ("backend", "frontend", "package.json", "pyproject.toml")
 
 SPLIT_SHARED_FILES = (
     FileSpec("common/init.py", "backend/src/__BACKEND_PACKAGE_NAME__/__init__.py"),
+    FileSpec("web/config.py", "backend/src/__BACKEND_PACKAGE_NAME__/config.py"),
     FileSpec("web/pyproject.append.toml", "backend/pyproject.toml", mode="append"),
     FileSpec("common/npmrc", "frontend/.npmrc"),
     FileSpec("common/tsconfig.json", "frontend/tsconfig.json"),
     FileSpec("web/tsconfig.app.json", "frontend/tsconfig.app.json"),
     FileSpec("common/tsconfig.node.json", "frontend/tsconfig.node.json"),
     FileSpec("common/vite-env.d.ts", "frontend/src/vite-env.d.ts"),
+    FileSpec("common/env.ts", "frontend/src/env.ts"),
     FileSpec("web/editorconfig", ".editorconfig"),
     FileSpec("web/gitattributes", ".gitattributes"),
     FileSpec("web/gitignore.append", ".gitignore", mode="append"),
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("scripts/web/dev.py", "scripts/dev.py"),
+    FileSpec("scripts/web/sync_api_types.py", "scripts/sync_api_types.py"),
     FileSpec("web/README.md", "README.md"),
     FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts", when="playwright"),
     ENV_EXAMPLE,
@@ -182,7 +199,7 @@ WEB = Profile(
     uv_adds=(
         UvAdd(
             dev=False,
-            pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN"),
+            pins=(*RUNTIME_PINS, "PY_FASTAPI", "PY_UVICORN", "PY_PYDANTIC_SETTINGS"),
             message="Adding backend runtime dependencies...",
         ),
         UvAdd(dev=True, pins=DEV_PINS, message="Adding backend dev tooling..."),
@@ -192,10 +209,12 @@ WEB = Profile(
         FileSpec("web/backend_main.py", "backend/src/__BACKEND_PACKAGE_NAME__/main.py"),
         FileSpec("web/test_health.py", "backend/tests/test_health.py"),
         FileSpec("web/package.json", "frontend/package.json"),
+        FileSpec("web/knip.json", "frontend/knip.json"),
         FileSpec("web/index.html", "frontend/index.html"),
         FileSpec("web/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("web/eslint.config.js", "frontend/eslint.config.js"),
         FileSpec("web/frontend_main.tsx", "frontend/src/main.tsx"),
+        FileSpec("web/api_schema.d.ts", "frontend/src/api/schema.d.ts"),
         FileSpec("web/App.tsx", "frontend/src/App.tsx"),
         FileSpec("web/App.test.tsx", "frontend/src/App.test.tsx"),
         FileSpec("web/test_setup.ts", "frontend/src/test/setup.ts"),
@@ -205,6 +224,7 @@ WEB = Profile(
         FileSpec("scripts/web/fix.py", "scripts/fix.py", when="no_playwright"),
         FileSpec("scripts/game/check.py", "scripts/check.py", when="playwright"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py", when="playwright"),
+        FileSpec("web/AGENTS.md", "AGENTS.md"),
     ),
     npm_install=True,
     playwright=False,
@@ -216,7 +236,10 @@ WEB = Profile(
         "npm --prefix frontend run dev",
     ),
     fresh_paths=SPLIT_FRESH_PATHS,
-    template_context=(("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),),
+    template_context=(
+        ("TSCONFIG_JSX_OPTION", '\n    "jsx": "react-jsx",'),
+        ("MAX_COMPLEXITY", "12"),
+    ),
 )
 
 GAME = Profile(
@@ -234,15 +257,18 @@ GAME = Profile(
         FileSpec("game/backend_main.py", "backend/src/__BACKEND_PACKAGE_NAME__/main.py"),
         FileSpec("game/test_game_api.py", "backend/tests/test_game_api.py"),
         FileSpec("game/package.json", "frontend/package.json"),
+        FileSpec("game/knip.json", "frontend/knip.json"),
         FileSpec("game/index.html", "frontend/index.html"),
         FileSpec("game/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("game/eslint.config.js", "frontend/eslint.config.js"),
         FileSpec("game/frontend_main.ts", "frontend/src/main.ts"),
+        FileSpec("game/api_schema.d.ts", "frontend/src/api/schema.d.ts"),
         FileSpec("game/scene.ts", "frontend/src/game/GameScene.ts"),
         FileSpec("game/game-smoke.spec.ts", "frontend/tests/game-smoke.spec.ts", when="playwright"),
         FileSpec("game/style.css", "frontend/src/style.css"),
         FileSpec("scripts/game/check.py", "scripts/check.py"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py"),
+        FileSpec("game/AGENTS.md", "AGENTS.md"),
     ),
     npm_install=True,
     playwright=True,
@@ -250,7 +276,10 @@ GAME = Profile(
     needs_node=True,
     next_steps=WEB.next_steps,
     fresh_paths=SPLIT_FRESH_PATHS,
-    template_context=(("TSCONFIG_JSX_OPTION", ""),),
+    template_context=(
+        ("TSCONFIG_JSX_OPTION", ""),
+        ("MAX_COMPLEXITY", "15"),
+    ),
 )
 
 PROFILES: dict[str, Profile] = {profile.name: profile for profile in (BASE, DESKTOP, WEB, GAME)}

@@ -1,0 +1,4 @@
+{
+  "ignore": ["src/api/schema.d.ts"],
+  "ignoreDependencies": ["openapi-typescript"]
+}

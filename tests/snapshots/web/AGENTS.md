@@ -1,0 +1,33 @@
+# AGENTS.md
+
+Operational guide for AI coding agents working in this repository.
+
+## Commands
+
+- Fast loop while editing: `uv run scripts/check.py --fast --quiet` (add `--backend` or `--frontend` to narrow scope)
+- Full check before finishing: `uv run scripts/check.py`
+- Auto-fix formatting/lint then check: `uv run scripts/fix.py`
+- Regenerate API types after changing backend routes/models: `uv run scripts/sync_api_types.py`
+- Run backend + frontend dev servers: `uv run scripts/dev.py`
+
+## Directory Map
+
+- `backend/src/demo_app_backend/` — FastAPI app and routes
+- `backend/src/demo_app_backend/config.py` — typed `pydantic-settings` config
+- `backend/tests/` — pytest suite (relaxed Pyright fixture rules; `src/` and `scripts/` stay strict)
+- `frontend/src/` — React + TypeScript app
+- `frontend/src/env.ts` — typed Vite env helper (`VITE_*` vars)
+- `scripts/` — standalone verification and dev runners
+
+## Dependencies & Generated Metadata
+
+- Backend: `uv --directory backend add <pkg>` (or `--dev`).
+- Frontend: `npm --prefix frontend install <pkg>` (or `--save-dev`).
+- Never hand-edit `uv.lock`, `frontend/package-lock.json`, or `.reposeed.json`.
+
+## Guardrails
+
+- Never add `any`, `cast(Any, ...)`, `as unknown as`, bare `# type: ignore`, bare `# noqa`, `@ts-expect-error`, or `eslint-disable` to silence checks.
+- Never skip, delete, or weaken tests just to get green.
+- Add env vars to `backend/src/demo_app_backend/config.py` or `frontend/src/env.ts` instead of scattering `os.getenv()` / `import.meta.env` calls.
+- Never commit `.env` or real secrets (`detect-secrets` runs on pre-commit).

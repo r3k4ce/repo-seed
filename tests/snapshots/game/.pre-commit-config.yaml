@@ -22,6 +22,14 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
 
+      - id: detect-secrets
+        name: detect-secrets
+        entry: uv --project backend run detect-secrets-hook --no-verify
+        language: system
+        types: [text]
+        exclude: (^|/)(uv\.lock|package-lock\.json)$
+        stages: [pre-commit]
+
       - id: project-check
         name: project check
         entry: uv run scripts/check.py

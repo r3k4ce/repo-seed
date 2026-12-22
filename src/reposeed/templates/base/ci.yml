@@ -41,3 +41,6 @@ jobs:
 
       - name: Pytest
         run: uv run --locked pytest
+
+      - name: Vulture
+        run: uv run --locked vulture

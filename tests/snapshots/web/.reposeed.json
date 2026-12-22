@@ -18,6 +18,8 @@
     "NPM_ESLINT_PLUGIN_REACT_REFRESH": "0.5.7",
     "NPM_GLOBALS": "17.12.0",
     "NPM_JSDOM": "29.1.1",
+    "NPM_KNIP": "6.57.0",
+    "NPM_OPENAPI_TYPESCRIPT": "7.13.0",
     "NPM_REACT": "19.3.0",
     "NPM_REACT_DOM": "19.3.0",
     "NPM_TAILWINDCSS": "4.3.3",
@@ -33,14 +35,17 @@
     "NPM_VITEJS_PLUGIN_REACT": "6.1.1",
     "NPM_VITEST": "5.0.2",
     "NPM_VITEST_COVERAGE_V8": "5.0.2",
+    "PY_DETECT_SECRETS": "1.5.0",
     "PY_FASTAPI": "0.141.1",
     "PY_PRE_COMMIT": "4.6.2",
+    "PY_PYDANTIC_SETTINGS": "2.16.4",
     "PY_PYRIGHT": "1.1.414",
     "PY_PYTEST": "9.1.1",
     "PY_PYTEST_COV": "7.1.0",
     "PY_PYTHON_DOTENV": "1.2.3",
     "PY_RUFF": "0.16.9",
     "PY_UVICORN": "0.54.0",
+    "PY_VULTURE": "2.16",
     "UV_MIN": "0.5.0"
   }
 }

@@ -15,6 +15,14 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
 
+      - id: detect-secrets
+        name: detect-secrets
+        entry: uv run detect-secrets-hook --no-verify
+        language: system
+        types: [text]
+        exclude: (^|/)(uv\.lock|package-lock\.json)$
+        stages: [pre-commit]
+
       - id: pyright
         name: pyright type check
         entry: uv run pyright
