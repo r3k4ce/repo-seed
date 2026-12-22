@@ -383,9 +383,9 @@ def _write_files(
         if tracker is not None:
             tracker.backup(path)
         if item.mode == "append":
-            append_file(path, item.text)
+            append_file(path, item.text, root=prepared.root)
         else:
-            write_file(path, item.text)
+            write_file(path, item.text, root=prepared.root)
 
 
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:

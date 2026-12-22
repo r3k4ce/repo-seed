@@ -13,8 +13,9 @@ import reposeed.create
 import reposeed.rollback
 from reposeed.cli import Options, main
 from reposeed.create import ScaffoldError, create
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.profiles import PIN_PACKAGES, PROFILES
-from reposeed.render import TemplateError, read_template
+from reposeed.render import TemplateError, UnsafePathError, read_template
 from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
@@ -1384,12 +1385,12 @@ def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.Mon
     real_write = reposeed.create.write_file
     calls = 0
 
-    def flaky_write(path: Path, text: str) -> None:
+    def flaky_write(path: Path, text: str, *, root: Path | None = None) -> None:
         nonlocal calls
         calls += 1
         if calls == 3:
             raise OSError("disk full")
-        real_write(path, text)
+        real_write(path, text, root=root)
 
     monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
     runner = FakeRunner(project)
@@ -2167,3 +2168,69 @@ def test_dry_run_web_with_playwright_includes_chromium(
     assert "  [frontend] npm exec playwright install chromium" in out
     assert "  [write] frontend/playwright.config.ts" in out
     assert "  [write] frontend/tests/web-smoke.spec.ts" in out
+
+
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+
+@pytest.mark.parametrize(
+    ("rel_name", "kind"),
+    [
+        (".editorconfig", "file"),
+        (".gitignore", "file"),
+        (METADATA_FILE, "file"),
+        (".editorconfig", "broken"),
+        ("scripts", "dir"),
+    ],
+)
+def test_force_rejects_symlinks_pointing_outside_root(
+    tmp_path: Path, rel_name: str, kind: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = _project(tmp_path)
+
+    canary_file = outside / "canary.txt"
+    outside_dir = outside / "scripts_target"
+    if kind == "file":
+        canary_file.write_text("original canary\n", encoding="utf-8")
+        _symlink_or_skip(project / rel_name, canary_file)
+    elif kind == "broken":
+        _symlink_or_skip(project / rel_name, canary_file)
+    else:
+        outside_dir.mkdir()
+        _symlink_or_skip(project / rel_name, outside_dir, target_is_directory=True)
+
+    options = replace(
+        BASE,
+        force=True,
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, FakeRunner(project), project, tmp_path / "home")
+
+    assert isinstance(info.value.cause, UnsafePathError)
+    assert info.value.cleanup_status == "cleaned"
+    if kind == "file":
+        assert canary_file.read_text(encoding="utf-8") == "original canary\n"
+    elif kind == "broken":
+        assert not canary_file.exists()
+    else:
+        assert list(outside_dir.iterdir()) == []
+
+
+def test_write_metadata_rejects_symlink_pointing_outside_root(tmp_path: Path) -> None:
+    outside = tmp_path / "metadata_canary.json"
+    outside.write_text('{"canary": true}\n', encoding="utf-8")
+    project = _project(tmp_path)
+    _symlink_or_skip(project / METADATA_FILE, outside)
+
+    with pytest.raises(UnsafePathError):
+        write_metadata(project, PROFILES["base"], BASE, VERSIONS)
+    assert outside.read_text(encoding="utf-8") == '{"canary": true}\n'

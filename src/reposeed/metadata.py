@@ -102,7 +102,7 @@ def write_metadata(
 ) -> None:
     """Write ``.reposeed.json`` at ``root`` using normalized UTF-8 LF output."""
     metadata = build_metadata(profile, options, versions)
-    write_file(root / METADATA_FILE, format_metadata(metadata))
+    write_file(root / METADATA_FILE, format_metadata(metadata), root=root)
 
 
 def _require_str(mapping: Mapping[str, object], key: str, *, non_empty: bool = True) -> str:
