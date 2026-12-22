@@ -9,7 +9,7 @@ from typing import Literal
 
 from reposeed import __version__
 from reposeed.create import build_context
-from reposeed.metadata import Metadata, load_metadata, profile_versions
+from reposeed.metadata import Metadata, load_metadata, profile_versions, read_contained_bytes
 from reposeed.profiles import PROFILES, include_file, uses_playwright
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
@@ -79,10 +79,11 @@ def _contains_block(actual: str, expected_block: str) -> bool:
     return f"\n{needle}\n" in f"\n{haystack}\n"
 
 
-def _check_file_drift(target: Path, rel_path: str, mode: str, rendered: str) -> FileDrift | None:
+def _check_file_drift(root_real: Path, rel_path: str, mode: str, rendered: str) -> FileDrift | None:
+    raw_bytes = read_contained_bytes(root_real, rel_path)
     if mode == "append":
         expected = normalize_lf(rendered).lstrip("\n").rstrip("\n") + "\n"
-        if not target.is_file():
+        if raw_bytes is None:
             return FileDrift(
                 path=rel_path,
                 mode="append",
@@ -90,7 +91,7 @@ def _check_file_drift(target: Path, rel_path: str, mode: str, rendered: str) -> 
                 actual="",
                 expected=expected,
             )
-        actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
+        actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
         if not _contains_block(actual, expected):
             return FileDrift(
                 path=rel_path,
@@ -102,7 +103,7 @@ def _check_file_drift(target: Path, rel_path: str, mode: str, rendered: str) -> 
         return None
 
     expected = normalize_lf(rendered).rstrip("\n") + "\n"
-    if not target.is_file():
+    if raw_bytes is None:
         return FileDrift(
             path=rel_path,
             mode="write",
@@ -110,7 +111,7 @@ def _check_file_drift(target: Path, rel_path: str, mode: str, rendered: str) -> 
             actual="",
             expected=expected,
         )
-    actual = normalize_lf(target.read_bytes().decode("utf-8", errors="replace"))
+    actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
     if actual != expected:
         return FileDrift(
             path=rel_path,
@@ -138,6 +139,7 @@ def _compute_pin_deltas(
 def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
     """Inspect ``root`` for pin and template drift without modifying any files."""
     metadata = load_metadata(root)
+    root_real = root.resolve(strict=True)
     profile = PROFILES[metadata.profile]
     options = metadata.options
     current_versions = bundled_versions()
@@ -163,7 +165,7 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
         if not _matches_only(rel_path, only):
             continue
         rendered = render(read_template(spec.template), context, source=spec.template)
-        drift = _check_file_drift(root / rel_path, rel_path, spec.mode, rendered)
+        drift = _check_file_drift(root_real, rel_path, spec.mode, rendered)
         if drift is not None:
             file_drifts.append(drift)
 

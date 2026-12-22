@@ -10,8 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,7 +42,6 @@ def main() -> None:
             Step(("uv", "run", "vulture"), BACKEND, "backend", fast=False),
             Step(("uv", "run", "scripts/sync_api_types.py"), ROOT, None, fast=False),
             Step(("npm", "run", "lint:fix"), FRONTEND, "frontend"),
-            Step(("npm", "run", "lint"), FRONTEND, "frontend"),
             Step(("npm", "run", "typecheck"), FRONTEND, "frontend"),
             Step(
                 ("check-suppressions", "src"),
@@ -50,7 +51,7 @@ def main() -> None:
             ),
             Step(("npm", "run", "test"), FRONTEND, "frontend", fast=False),
             Step(("npm", "run", "knip"), FRONTEND, "frontend", fast=False),
-            Step(("npm", "run", "build"), FRONTEND, "frontend", fast=False),
+            Step(("npm", "run", "build:bundle"), FRONTEND, "frontend", fast=False),
         ],
         description="Apply automatic fixes, then run the checks.",
     )

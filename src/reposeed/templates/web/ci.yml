@@ -81,7 +81,7 @@ __CI_FRONTEND_TEST_STEPS__
 
       - name: Frontend build
         working-directory: frontend
-        run: npm run build
+        run: npm run build:bundle
 
       - name: Frontend dead-code check
         working-directory: frontend

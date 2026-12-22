@@ -10,8 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,7 +50,7 @@ def main() -> None:
             Step(("npm", "run", "test", "--if-present"), FRONTEND, "frontend", fast=False),
             Step(("npm", "run", "test:e2e", "--if-present"), FRONTEND, "frontend", fast=False),
             Step(("npm", "run", "knip"), FRONTEND, "frontend", fast=False),
-            Step(("npm", "run", "build"), FRONTEND, "frontend", fast=False),
+            Step(("npm", "run", "build:bundle"), FRONTEND, "frontend", fast=False),
             Step(("uv", "run", "scripts/sync_api_types.py", "--check"), ROOT, None, fast=False),
         ],
         description="Run the project checks.",
