@@ -1,11 +1,10 @@
 import Phaser from "phaser";
+import type { components } from "./api/schema";
+import { env } from "./env";
 import { GameScene } from "./game/GameScene";
 import "./style.css";
 
-type GameState = {
-  status: string;
-  project: string;
-};
+type GameState = components["schemas"]["GameStateResponse"];
 
 const root = document.querySelector<HTMLDivElement>("#root");
 
@@ -17,7 +16,7 @@ root.innerHTML = `
   <main>
     <header>
       <h1>__PROJECT_NAME__</h1>
-      <p id="backend-status">Backend: checking...</p>
+      <p id="backend-status" role="status" aria-live="polite" aria-atomic="true">Backend: checking...</p>
     </header>
     <div id="game" class="game-shell"></div>
   </main>
@@ -25,7 +24,7 @@ root.innerHTML = `
 
 const status = document.querySelector<HTMLParagraphElement>("#backend-status");
 
-fetch("/api/game/state")
+fetch(`${env.apiBaseUrl}/api/game/state`)
   .then((response) => response.json() as Promise<GameState>)
   .then((state) => {
     if (status) {

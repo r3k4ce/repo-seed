@@ -390,9 +390,9 @@ def _write_files(
         if tracker is not None:
             tracker.backup(path)
         if item.mode == "append":
-            append_file(path, item.text)
+            append_file(path, item.text, root=prepared.root)
         else:
-            write_file(path, item.text)
+            write_file(path, item.text, root=prepared.root)
 
 
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
@@ -552,23 +552,28 @@ def _install_frontend(
     root: Path,
     *,
     playwright: bool,
-    split: _SplitContext | None = None,
+    split: _SplitContext,
 ) -> None:
     frontend = root / FRONTEND
-    prefix = split.prefix if split is not None else None
     if profile.npm_install:
-        if split is not None and split.cancel.is_set():
+        if split.cancel.is_set():
             return
         _say_step("Installing frontend dependencies...", runner, split)
         _run_command(
-            runner, ["npm", "install", "--no-audit", "--legacy-peer-deps"], frontend, prefix=prefix
+            runner,
+            ["npm", "install", "--no-audit", "--legacy-peer-deps"],
+            frontend,
+            prefix=split.prefix,
         )
     if playwright:
-        if split is not None and split.cancel.is_set():
+        if split.cancel.is_set():
             return
         _say_step("Installing Playwright Chromium...", runner, split)
         _run_command(
-            runner, ["npm", "exec", "playwright", "install", "chromium"], frontend, prefix=prefix
+            runner,
+            ["npm", "exec", "playwright", "install", "chromium"],
+            frontend,
+            prefix=split.prefix,
         )
 
 
@@ -735,8 +740,8 @@ def _scaffold_files_and_deps(
     runner: Runner,
     tracker: RollbackTracker | None,
 ) -> None:
-    playwright_enabled = uses_playwright(prepared.profile, options.playwright)
     if prepared.profile.layout == "split":
+        playwright_enabled = uses_playwright(prepared.profile, options.playwright)
         frontend_prefix = f"{FRONTEND}/"
         _write_files(
             prepared,
@@ -760,8 +765,6 @@ def _scaffold_files_and_deps(
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
     write_metadata(prepared.root, prepared.profile, options, prepared.versions)
-    _sync_tracker(tracker)
-    _install_frontend(prepared.profile, runner, prepared.root, playwright=playwright_enabled)
     _sync_tracker(tracker)
 
 

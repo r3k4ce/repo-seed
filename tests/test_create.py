@@ -13,8 +13,9 @@ import reposeed.create
 import reposeed.rollback
 from reposeed.cli import Options, main
 from reposeed.create import ScaffoldError, create
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.profiles import PIN_PACKAGES, PROFILES
-from reposeed.render import TemplateError, read_template
+from reposeed.render import TemplateError, UnsafePathError, read_template
 from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
@@ -40,13 +41,15 @@ def pin(key: str) -> str:
 
 DEV_PINS_ARGS = (
     f"{pin('PY_RUFF')} {pin('PY_PYTEST')} {pin('PY_PYTEST_COV')} "
-    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')}"
+    f"{pin('PY_PYRIGHT')} {pin('PY_PRE_COMMIT')} {pin('PY_DETECT_SECRETS')} "
+    f"{pin('PY_VULTURE')}"
 )
 DEV_ADD = f"uv add --frozen --dev {DEV_PINS_ARGS} | ."
 WEB_DEV_ADD = f"uv add --dev {DEV_PINS_ARGS} | backend"
 RUNTIME_ADD = f"uv add {pin('PY_PYTHON_DOTENV')} | ."
 WEB_RUNTIME_ADD = (
-    f"uv add --frozen {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} {pin('PY_UVICORN')} | backend"
+    f"uv add --frozen {pin('PY_PYTHON_DOTENV')} {pin('PY_FASTAPI')} "
+    f"{pin('PY_UVICORN')} {pin('PY_PYDANTIC_SETTINGS')} | backend"
 )
 HOOKS_INSTALL = "uv run pre-commit install --hook-type pre-commit --hook-type pre-push | ."
 NO_HOOKS = "Warning: No .git directory found. Skipping hook installation.\n"
@@ -129,6 +132,7 @@ def test_base_files(tmp_path: Path) -> None:
         ".pre-commit-config.yaml",
         ".python-version",
         ".reposeed.json",
+        "AGENTS.md",
         "README.md",
         "pyproject.toml",
         "scripts/check.py",
@@ -136,6 +140,7 @@ def test_base_files(tmp_path: Path) -> None:
         "scripts/fix.py",
         "src/demo_app/__init__.py",
         "src/demo_app/__main__.py",
+        "src/demo_app/config.py",
         "tests/test_smoke.py",
     ]
     pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
@@ -201,12 +206,19 @@ def test_ruff_rules_are_tightened(tmp_path: Path) -> None:
             '"PIE"',
             '"PGH003"',
             '"PGH004"',
+            '"TID252"',
         ):
             assert rule in pyproject, (profile, rule)
         assert '"PLR"' not in pyproject
         assert '"PLR2004"' not in pyproject
-        assert "[tool.ruff.lint.mccabe]\nmax-complexity = 10" in pyproject
+        expected_complexity = 15 if profile == "game" else 12
+        assert f"[tool.ruff.lint.mccabe]\nmax-complexity = {expected_complexity}" in pyproject
         assert '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["PLR0913"]' in pyproject
+        assert '[[tool.pyright.executionEnvironments]]\nroot = "tests"' in pyproject
+        assert "reportUnknownParameterType = false" in pyproject
+        assert "fail_under" not in pyproject
+        assert "[tool.vulture]" in pyproject
+        assert "min_confidence = 80" in pyproject
 
 
 @pytest.mark.parametrize("profile", ["web", "game"])
@@ -219,13 +231,22 @@ def test_frontend_configs_are_tightened(tmp_path: Path, profile: str) -> None:
     assert compiler["noImplicitReturns"] is True
 
     eslint = (project / "frontend/eslint.config.js").read_text(encoding="utf-8")
-    assert '"complexity": ["error", 10]' in eslint
+    expected_complexity = 15 if profile == "game" else 12
+    assert f'"complexity": ["error", {expected_complexity}]' in eslint
     assert '"no-empty": ["error", { "allowEmptyCatch": false }]' in eslint
     assert '"@typescript-eslint/no-explicit-any": "error"' in eslint
     assert '"@typescript-eslint/ban-ts-comment":' in eslint
     assert '"ts-ignore": true' in eslint
     assert '"ts-nocheck": true' in eslint
     assert '"ts-expect-error": "allow-with-description"' in eslint
+    assert '"no-restricted-imports":' in eslint
+    assert '"../../*"' in eslint
+    package = json.loads((project / "frontend/package.json").read_text(encoding="utf-8"))
+    assert package["scripts"]["knip"] == "knip"
+    assert "knip" in package["devDependencies"]
+    if profile == "web":
+        vite_config = (project / "frontend/vite.config.ts").read_text(encoding="utf-8")
+        assert "thresholds:" not in vite_config
 
 
 def test_base_no_github_actions(tmp_path: Path) -> None:
@@ -497,19 +518,24 @@ def test_web_files(tmp_path: Path) -> None:
         ".gitignore",
         ".pre-commit-config.yaml",
         ".reposeed.json",
+        "AGENTS.md",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
         "backend/pyproject.toml",
         "backend/src/demo_app_backend/__init__.py",
+        "backend/src/demo_app_backend/config.py",
         "backend/src/demo_app_backend/main.py",
         "backend/tests/test_health.py",
         "frontend/.npmrc",
         "frontend/eslint.config.js",
         "frontend/index.html",
+        "frontend/knip.json",
         "frontend/package.json",
         "frontend/src/App.test.tsx",
         "frontend/src/App.tsx",
+        "frontend/src/api/schema.d.ts",
+        "frontend/src/env.ts",
         "frontend/src/main.tsx",
         "frontend/src/style.css",
         "frontend/src/test/setup.ts",
@@ -521,6 +547,7 @@ def test_web_files(tmp_path: Path) -> None:
         "scripts/check.py",
         "scripts/dev.py",
         "scripts/fix.py",
+        "scripts/sync_api_types.py",
     ]
     pyproject = (project / "backend/pyproject.toml").read_text(encoding="utf-8")
     assert pyproject.startswith('[project]\nname = "demo-app-backend"\n')
@@ -533,7 +560,7 @@ def test_web_files(tmp_path: Path) -> None:
     assert (
         (project / "backend/tests/test_health.py")
         .read_text(encoding="utf-8")
-        .startswith("from demo_app_backend.main import health\n")
+        .startswith("from demo_app_backend.main import HealthResponse, health\n")
     )
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
@@ -641,18 +668,23 @@ def test_game_files(tmp_path: Path) -> None:
         ".gitignore",
         ".pre-commit-config.yaml",
         ".reposeed.json",
+        "AGENTS.md",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
         "backend/pyproject.toml",
         "backend/src/demo_app_backend/__init__.py",
+        "backend/src/demo_app_backend/config.py",
         "backend/src/demo_app_backend/main.py",
         "backend/tests/test_game_api.py",
         "frontend/.npmrc",
         "frontend/eslint.config.js",
         "frontend/index.html",
+        "frontend/knip.json",
         "frontend/package.json",
         "frontend/playwright.config.ts",
+        "frontend/src/api/schema.d.ts",
+        "frontend/src/env.ts",
         "frontend/src/game/GameScene.ts",
         "frontend/src/main.ts",
         "frontend/src/style.css",
@@ -665,6 +697,7 @@ def test_game_files(tmp_path: Path) -> None:
         "scripts/check.py",
         "scripts/dev.py",
         "scripts/fix.py",
+        "scripts/sync_api_types.py",
     ]
     package = (project / "frontend/package.json").read_text(encoding="utf-8")
     assert '"name": "demo-app-frontend",' in package
@@ -687,6 +720,7 @@ def test_game_files(tmp_path: Path) -> None:
     assert "Install Playwright Chromium" in ci
     assert "require('./package.json').scripts['test:e2e']" in ci
     assert "Frontend typecheck" in ci
+    assert "uv run scripts/sync_api_types.py --check" in ci
     assert ci.index("npm run lint") < ci.index("npm run typecheck") < ci.index("npm run test:e2e")
     assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
         "scripts/game/check.py"
@@ -744,6 +778,7 @@ def test_desktop_files(tmp_path: Path) -> None:
     # desktop (ported from new-project.ps1) differs from base in these shared files.
     expected = {
         **base,
+        "AGENTS.md": read_template("desktop/AGENTS.md").replace("__PACKAGE_NAME__", "demo_app"),
         "README.md": base["README.md"]
         .replace(
             "Tests live in tests/.",
@@ -776,6 +811,7 @@ def test_desktop_files(tmp_path: Path) -> None:
         ),
     }
     for path in (
+        "AGENTS.md",
         "README.md",
         "src/demo_app/__main__.py",
         ".gitattributes",
@@ -801,6 +837,60 @@ def test_desktop_files(tmp_path: Path) -> None:
     smoke = desktop["tests/test_desktop_smoke.py"]
     assert "from demo_app.ui.main_window import MainWindow\n" in smoke
     assert 'assert window.windowTitle() == "demo-app"' in smoke
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+def test_agents_md_generated_and_concise(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    agents = (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert len(agents.splitlines()) < 60
+    assert "uv run scripts/check.py --fast --quiet" in agents
+    assert "uv run scripts/check.py" in agents
+    assert "uv run scripts/fix.py" in agents
+    assert "uv run scripts/dev.py" in agents
+    assert ".reposeed.json" in agents
+    assert "cast(Any" in agents
+    assert "as unknown as" in agents
+    assert "# type: ignore" in agents
+    assert "# noqa" in agents
+    assert "@ts-expect-error" in agents
+    assert "__" not in agents.replace("__init__", "").replace("__main__", "")
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+def test_typed_config_files_generated(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    env_example = (project / ".env.example").read_text(encoding="utf-8")
+    assert "APP_NAME" in env_example
+    assert "DEBUG" in env_example
+    if profile in ("base", "desktop"):
+        config = (project / "src/demo_app/config.py").read_text(encoding="utf-8")
+        assert "class Settings" in config
+        assert '"demo-app"' in config
+        assert "load_dotenv" in config
+    else:
+        config = (project / "backend/src/demo_app_backend/config.py").read_text(encoding="utf-8")
+        assert "BaseSettings" in config
+        assert '"demo-app"' in config
+        env_ts = (project / "frontend/src/env.ts").read_text(encoding="utf-8")
+        assert "VITE_API_BASE_URL" in env_ts
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+def test_detect_secrets_pre_commit_hook(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    pre_commit = (project / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "id: detect-secrets" in pre_commit
+    assert "detect-secrets-hook --no-verify" in pre_commit
+    assert "uv\\.lock" in pre_commit
+    assert "package-lock\\.json" in pre_commit
+    if profile in ("web", "game"):
+        assert "uv --project backend run detect-secrets-hook --no-verify" in pre_commit
+    else:
+        assert "uv run detect-secrets-hook --no-verify" in pre_commit
 
 
 def test_web_no_github_actions(tmp_path: Path) -> None:
@@ -1384,12 +1474,12 @@ def test_rollback_on_write_files_oserror(tmp_path: Path, monkeypatch: pytest.Mon
     real_write = reposeed.create.write_file
     calls = 0
 
-    def flaky_write(path: Path, text: str) -> None:
+    def flaky_write(path: Path, text: str, *, root: Path | None = None) -> None:
         nonlocal calls
         calls += 1
         if calls == 3:
             raise OSError("disk full")
-        real_write(path, text)
+        real_write(path, text, root=root)
 
     monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
     runner = FakeRunner(project)
@@ -1683,8 +1773,8 @@ def test_create_skips_redundant_final_sync_before_commit(
 
     monkeypatch.setattr(RollbackTracker, "sync", counting_sync)
     _create(BASE, project)
-    # _init_python + 2 uv_adds + _write_files + _install_frontend = 5 (no 6th sync after hooks).
-    assert sync_calls == 5
+    # _init_python + 2 uv_adds + _write_files = 4 (no 5th sync after hooks).
+    assert sync_calls == 4
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))
@@ -1737,9 +1827,10 @@ def test_ci_job_layout(tmp_path: Path, name: str) -> None:
 
     assert "jobs:\n  backend:\n" in ci
     assert "\n  frontend:\n    runs-on: ubuntu-latest\n" in ci
+    assert "\n  contract:\n    runs-on: ubuntu-latest\n" in ci
     assert "  check:\n" not in ci
     assert "needs:" not in ci
-    assert ci.count("- uses: actions/checkout@v6") == 2
+    assert ci.count("- uses: actions/checkout@v6") == 3
     assert (
         "      - name: Install Python\n"
         "        working-directory: backend\n"
@@ -2339,3 +2430,69 @@ def test_rollback_tracker_is_preexisting_and_restore_backups(tmp_path: Path) -> 
     tracker.restore_backups()
     assert existing.read_text(encoding="utf-8") == "original\n"
     assert new_file.read_text(encoding="utf-8") == "new\n"
+
+
+def _symlink_or_skip(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+
+@pytest.mark.parametrize(
+    ("rel_name", "kind"),
+    [
+        (".editorconfig", "file"),
+        (".gitignore", "file"),
+        (METADATA_FILE, "file"),
+        (".editorconfig", "broken"),
+        ("scripts", "dir"),
+    ],
+)
+def test_force_rejects_symlinks_pointing_outside_root(
+    tmp_path: Path, rel_name: str, kind: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = _project(tmp_path)
+
+    canary_file = outside / "canary.txt"
+    outside_dir = outside / "scripts_target"
+    if kind == "file":
+        canary_file.write_text("original canary\n", encoding="utf-8")
+        _symlink_or_skip(project / rel_name, canary_file)
+    elif kind == "broken":
+        _symlink_or_skip(project / rel_name, canary_file)
+    else:
+        outside_dir.mkdir()
+        _symlink_or_skip(project / rel_name, outside_dir, target_is_directory=True)
+
+    options = replace(
+        BASE,
+        force=True,
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(options, FakeRunner(project), project, tmp_path / "home")
+
+    assert isinstance(info.value.cause, UnsafePathError)
+    assert info.value.cleanup_status == "cleaned"
+    if kind == "file":
+        assert canary_file.read_text(encoding="utf-8") == "original canary\n"
+    elif kind == "broken":
+        assert not canary_file.exists()
+    else:
+        assert list(outside_dir.iterdir()) == []
+
+
+def test_write_metadata_rejects_symlink_pointing_outside_root(tmp_path: Path) -> None:
+    outside = tmp_path / "metadata_canary.json"
+    outside.write_text('{"canary": true}\n', encoding="utf-8")
+    project = _project(tmp_path)
+    _symlink_or_skip(project / METADATA_FILE, outside)
+
+    with pytest.raises(UnsafePathError):
+        write_metadata(project, PROFILES["base"], BASE, VERSIONS)
+    assert outside.read_text(encoding="utf-8") == '{"canary": true}\n'

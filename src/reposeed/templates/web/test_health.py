@@ -1,5 +1,5 @@
-from __BACKEND_PACKAGE_NAME__.main import health
+from __BACKEND_PACKAGE_NAME__.main import HealthResponse, health
 
 
 def test_health() -> None:
-    assert health() == {"status": "ok", "project": "__PROJECT_NAME__"}
+    assert health() == HealthResponse(status="ok", project="__PROJECT_NAME__")

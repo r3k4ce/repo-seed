@@ -39,11 +39,12 @@ select = [
     "PIE",
     "PGH003",
     "PGH004",
+    "TID252",
 ]
 ignore = []
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+max-complexity = 12
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["PLR0913"]
@@ -70,6 +71,21 @@ reportMissingTypeStubs = false
 venvPath = "."
 venv = ".venv"
 
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+reportUnknownParameterType = false
+reportUnknownArgumentType = false
+reportUnknownVariableType = false
+reportUnknownMemberType = false
+reportUnknownLambdaType = false
+reportMissingParameterType = false
+reportMissingTypeArgument = false
+reportPrivateUsage = false
+reportUntypedFunctionDecorator = false
+reportUntypedClassDecorator = false
+reportUntypedBaseClass = false
+reportUnusedFunction = false
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config --cov --cov-report=term-missing:skip-covered --cov-report=xml"
@@ -83,9 +99,15 @@ omit = [".venv/*", "tests/*"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-fail_under = 80
 exclude_also = [
     "if TYPE_CHECKING:",
     "if __name__ == .__main__.:",
     "raise NotImplementedError"
 ]
+
+[tool.vulture]
+min_confidence = 80
+paths = ["src", "../scripts"]
+exclude = [".venv", "tests"]
+ignore_decorators = ["@app.*", "@router.*"]
+ignore_names = ["model_config"]
