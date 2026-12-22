@@ -473,7 +473,7 @@ def main() -> None:
             ),
             Step(("npm", "run", "test"), FRONTEND, "frontend", fast=False),
             Step(("npm", "run", "knip"), FRONTEND, "frontend", fast=False),
-            Step(("npm", "run", "build"), FRONTEND, "frontend", fast=False),
+            Step(("npm", "run", "build:bundle"), FRONTEND, "frontend", fast=False),
             Step(("uv", "run", "scripts/sync_api_types.py", "--check"), ROOT, None, fast=False),
         ],
         description="Run the project checks.",
