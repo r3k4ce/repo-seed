@@ -6,7 +6,7 @@ import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  { ignores: ["dist"] },
+  { ignores: ["dist", "src/api/schema.d.ts"] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
@@ -22,8 +22,17 @@ export default defineConfig([
     rules: {
       ...reactHooks.configs.recommended.rules,
       "react-refresh/only-export-components": ["warn", { allowConstantExport: true }],
-      "complexity": ["error", 10],
+      "complexity": ["error", 12],
       "no-empty": ["error", { "allowEmptyCatch": false }],
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            { group: ["../../*"], message: "Avoid deep parent relative imports." },
+            { group: ["**/test/**"], message: "Do not import test helpers into production code." },
+          ],
+        },
+      ],
       "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/ban-ts-comment": [
         "error",
@@ -31,6 +40,17 @@ export default defineConfig([
           "ts-ignore": true,
           "ts-nocheck": true,
           "ts-expect-error": "allow-with-description",
+        },
+      ],
+    },
+  },
+  {
+    files: ["**/*.{test,spec}.{ts,tsx}", "src/test/**"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [{ group: ["../../*"], message: "Avoid deep parent relative imports." }],
         },
       ],
     },

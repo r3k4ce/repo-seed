@@ -62,6 +62,9 @@ if os.environ.get("FAKE_EMIT_LINES") == "1":
     for idx in range(3):
         print(f"{tool}|{{line}}|line-{{idx}}", flush=True)
         time.sleep(0.01)
+out = os.environ.get("FAKE_STDOUT", "")
+if out:
+    print(out, flush=True)
 fail_on = {{item for item in os.environ.get("FAKE_FAIL_ON", "").splitlines() if item}}
 sys.exit(3 if line in fail_on else 0)
 """
@@ -104,10 +107,16 @@ def _run(
     task: str,
     fail_on: str = "",
     args: Sequence[str] = (),
+    fake_stdout: str = "",
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a template from backend/ with only the fakes on PATH and a caller VIRTUAL_ENV."""
-    env = {"PATH": str(bin_dir), "VIRTUAL_ENV": "/caller/venv", "FAKE_FAIL_ON": fail_on}
+    env = {
+        "PATH": str(bin_dir),
+        "VIRTUAL_ENV": "/caller/venv",
+        "FAKE_FAIL_ON": fail_on,
+        "FAKE_STDOUT": fake_stdout,
+    }
     # Windows needs these to start Python and to run .cmd shims.
     for name in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
         if name in os.environ:
@@ -124,21 +133,85 @@ def _run(
     )
 
 
-def _assert_scope_order(calls: list[str], profile: str, task: str, project_name: str) -> None:
-    expected_py = _expected_python_steps(profile, task, project_name)
-    expected_fe = _expected_frontend_steps(profile, task)
+def _assert_scope_order(
+    calls: list[str],
+    profile: str,
+    task: str,
+    project_name: str,
+    *,
+    include_sync: bool = True,
+    fast: bool = False,
+) -> None:
     if profile == "base":
-        assert calls == expected_py
+        expected = (
+            _expected_fast_steps(profile, task, project_name)
+            if fast
+            else _expected_steps(profile, task, project_name)
+        )
+        assert calls == expected
         return
-    py_calls = [call for call in calls if call.startswith("uv ")]
-    fe_calls = [call for call in calls if call.startswith("npm ")]
+    expected_py = (
+        _expected_fast_python_steps(profile, task, project_name)
+        if fast
+        else _expected_python_steps(profile, task, project_name)
+    )
+    expected_fe = (
+        _expected_fast_frontend_steps(profile, task)
+        if fast
+        else _expected_frontend_steps(profile, task)
+    )
+    py_calls = [call for call in calls if "| cwd=backend |" in call]
+    fe_calls = [call for call in calls if "| cwd=frontend |" in call]
     assert py_calls == expected_py
     assert fe_calls == expected_fe
-    assert len(calls) == len(expected_py) + len(expected_fe)
+    if include_sync and not fast:
+        sync_cmd = (
+            "uv run scripts/sync_api_types.py --check"
+            if task == "check"
+            else "uv run scripts/sync_api_types.py"
+        )
+        expected_sync = f"{sync_cmd} | cwd={project_name} | venv=unset"
+        sync_calls = [call for call in calls if f"| cwd={project_name} |" in call]
+        assert sync_calls == [expected_sync]
+        assert calls[-1] == expected_sync
+        assert len(calls) == len(expected_py) + len(expected_fe) + 1
+    else:
+        assert len(calls) == len(expected_py) + len(expected_fe)
 
 
 def _calls(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines()
+
+
+def _expected_fast_python_steps(profile: str, task: str, project_name: str) -> list[str]:
+    python_cwd = project_name if profile == "base" else "backend"
+    targets = "." if profile == "base" else ". ../scripts"
+    if task == "check":
+        python_steps = [f"uv run ruff format --check {targets}", f"uv run ruff check {targets}"]
+    else:
+        python_steps = [
+            f"uv run ruff check {targets} --fix",
+            f"uv run ruff format {targets}",
+            f"uv run ruff check {targets}",
+        ]
+    python_steps += ["uv run pyright"]
+    return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps]
+
+
+def _expected_fast_frontend_steps(profile: str, task: str) -> list[str]:
+    prefix = ["npm run lint:fix"] if task == "fix" else []
+    npm_steps = {
+        "base": [],
+        "web": [*prefix, "npm run lint", "npm run typecheck"],
+        "game": [*prefix, "npm run lint", "npm run typecheck"],
+    }[profile]
+    return [f"{step} | cwd=frontend | venv=unset" for step in npm_steps]
+
+
+def _expected_fast_steps(profile: str, task: str, project_name: str) -> list[str]:
+    return _expected_fast_python_steps(profile, task, project_name) + _expected_fast_frontend_steps(
+        profile, task
+    )
 
 
 def _expected_python_steps(profile: str, task: str, project_name: str) -> list[str]:
@@ -152,7 +225,7 @@ def _expected_python_steps(profile: str, task: str, project_name: str) -> list[s
             f"uv run ruff format {targets}",
             f"uv run ruff check {targets}",
         ]
-    python_steps += ["uv run pyright", "uv run pytest"]
+    python_steps += ["uv run pyright", "uv run pytest", "uv run vulture"]
     return [f"{step} | cwd={python_cwd} | venv=unset" for step in python_steps]
 
 
@@ -160,13 +233,21 @@ def _expected_frontend_steps(profile: str, task: str) -> list[str]:
     prefix = ["npm run lint:fix"] if task == "fix" else []
     npm_steps = {
         "base": [],
-        "web": [*prefix, "npm run lint", "npm run typecheck", "npm run test", "npm run build"],
+        "web": [
+            *prefix,
+            "npm run lint",
+            "npm run typecheck",
+            "npm run test",
+            "npm run knip",
+            "npm run build",
+        ],
         "game": [
             *prefix,
             "npm run lint",
             "npm run typecheck",
             "npm run test --if-present",
             "npm run test:e2e --if-present",
+            "npm run knip",
             "npm run build",
         ],
     }[profile]
@@ -174,9 +255,19 @@ def _expected_frontend_steps(profile: str, task: str) -> list[str]:
 
 
 def _expected_steps(profile: str, task: str, project_name: str) -> list[str]:
-    return _expected_python_steps(profile, task, project_name) + _expected_frontend_steps(
-        profile, task
+    python = _expected_python_steps(profile, task, project_name)
+    frontend = _expected_frontend_steps(profile, task)
+    if profile == "base":
+        return python + frontend
+    sync_cmd = (
+        "uv run scripts/sync_api_types.py --check"
+        if task == "check"
+        else "uv run scripts/sync_api_types.py"
     )
+    sync = [f"{sync_cmd} | cwd={project_name} | venv=unset"]
+    if task == "check":
+        return python + frontend + sync
+    return python + sync + frontend
 
 
 @pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
@@ -189,6 +280,7 @@ def test_every_profile_uses_a_tested_template() -> None:
     tested = {f"scripts/{profile}/{task}.py" for profile, task in CASES} | {
         "scripts/base/dev.py",
         "scripts/web/dev.py",
+        "scripts/web/sync_api_types.py",
     }
     for profile in SCAFFOLD_PROFILES.values():
         scripts = {spec.template for spec in profile.files if spec.dest.startswith("scripts/")}
@@ -214,6 +306,7 @@ def test_every_profile_uses_a_tested_template() -> None:
         *(f"scripts/{profile}/{task}.py" for profile, task in CASES),
         "scripts/base/dev.py",
         "scripts/web/dev.py",
+        "scripts/web/sync_api_types.py",
     ],
 )
 def test_template_checks_out_with_lf(rel_path: str) -> None:
@@ -313,6 +406,8 @@ def test_help_flag(tmp_path: Path, profile: str, task: str) -> None:
     assert completed.returncode == 0
     assert "usage:" in completed.stdout.lower()
     assert "--keep-going" in completed.stdout
+    assert "--fast" in completed.stdout
+    assert "--quiet" in completed.stdout
     if profile == "base":
         assert "--backend" not in completed.stdout
         assert "--frontend" not in completed.stdout
@@ -365,7 +460,7 @@ def test_scope_flags(tmp_path: Path, profile: str, task: str) -> None:
     log.write_text("", encoding="utf-8")
     both = _run(bin_dir, project, task, args=("--backend", "--frontend"))
     assert both.returncode == 0, both.stderr
-    _assert_scope_order(_calls(log), profile, task, project.name)
+    _assert_scope_order(_calls(log), profile, task, project.name, include_sync=False)
 
 
 def test_keep_going_runs_all_steps_and_prints_summary(tmp_path: Path) -> None:
@@ -396,8 +491,19 @@ def test_keep_going_missing_tool_continues(tmp_path: Path) -> None:
 
     assert completed.returncode == 127
     assert "error: 'uv' was not found on PATH" in completed.stderr
-    assert "Failed steps (4):" in completed.stderr
+    assert "Failed steps (6):" in completed.stderr
     assert _calls(log) == _expected_frontend_steps("web", "check")
+
+
+@pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
+def test_fast_flag_skips_slow_steps(tmp_path: Path, profile: str, task: str) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    project = _project(tmp_path, profile, task)
+
+    completed = _run(bin_dir, project, task, args=("--fast",))
+
+    assert completed.returncode == 0, completed.stderr
+    _assert_scope_order(_calls(log), profile, task, project.name, include_sync=False, fast=True)
 
 
 @pytest.mark.parametrize(("profile", "task"), SPLIT_CASES, ids=SPLIT_CASE_IDS)
@@ -443,18 +549,30 @@ def test_parallel_output_blocks_do_not_interleave(tmp_path: Path) -> None:
 
     assert completed.returncode == 0, completed.stderr
     lines = completed.stdout.splitlines()
-    # 8 steps * (1 header line + 3 output lines) = 32 contiguous lines.
-    assert len(lines) == 32
-    for offset in range(0, len(lines), 4):
-        header = lines[offset]
-        assert header.startswith(("[backend] > ", "[frontend] > "))
-        tool = "uv" if header.startswith("[backend] > ") else "npm"
-        cmd = header.split(" > ", 1)[1]
-        assert lines[offset + 1 : offset + 4] == [
+    idx = 0
+    subprocess_blocks = 0
+    suppression_headers = 0
+    while idx < len(lines):
+        header = lines[idx]
+        if header in (
+            "[backend] > check-suppressions src",
+            "[frontend] > check-suppressions src",
+        ):
+            suppression_headers += 1
+            idx += 1
+            continue
+        assert header.startswith(("[backend] > ", "[frontend] > ", "> "))
+        tool = "npm" if header.startswith("[frontend] > ") else "uv"
+        cmd = header.split("> ", 1)[1]
+        assert lines[idx + 1 : idx + 4] == [
             f"{tool}|{cmd}|line-0",
             f"{tool}|{cmd}|line-1",
             f"{tool}|{cmd}|line-2",
         ]
+        subprocess_blocks += 1
+        idx += 4
+    assert subprocess_blocks == 11
+    assert suppression_headers == 2
 
 
 def test_parallel_fail_fast_stops_sibling_process(tmp_path: Path) -> None:
@@ -481,6 +599,26 @@ def test_parallel_fail_fast_stops_sibling_process(tmp_path: Path) -> None:
     assert "[frontend]" not in completed.stderr
     npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
     assert _wait_for_pid_gone(npm_pid)
+
+
+def test_parallel_quiet_flag_prints_pass_and_dumps_on_failure(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+
+    completed = _run(
+        bin_dir,
+        project,
+        "check",
+        fail_on="npm run lint",
+        args=("--fast", "--quiet", "--keep-going"),
+        fake_stdout="parallel quiet diagnostic",
+    )
+
+    assert completed.returncode == 3
+    assert "PASS [backend] > uv run ruff format --check . ../scripts" in completed.stdout
+    assert "FAIL [frontend] > npm run lint (exit 3)" in completed.stdout
+    assert "parallel quiet diagnostic" not in completed.stdout
+    assert "parallel quiet diagnostic" in completed.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT delivery differs on Windows")
@@ -519,6 +657,86 @@ def test_parallel_sigint_terminates_both_scopes(tmp_path: Path) -> None:
     npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
     assert _wait_for_pid_gone(uv_pid)
     assert _wait_for_pid_gone(npm_pid)
+
+
+def test_quiet_flag_prints_pass_and_hides_stdout(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "base", "check")
+
+    completed = _run(bin_dir, project, "check", args=("--quiet",), fake_stdout="noisy tool output")
+
+    assert completed.returncode == 0, completed.stderr
+    assert "noisy tool output" not in completed.stdout
+    assert "noisy tool output" not in completed.stderr
+    assert "PASS > uv run ruff format --check ." in completed.stdout
+    assert "PASS > uv run pytest" in completed.stdout
+
+
+def test_quiet_flag_dumps_output_on_failure(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "base", "check")
+
+    completed = _run(
+        bin_dir,
+        project,
+        "check",
+        fail_on="uv run ruff check .",
+        args=("--quiet", "--keep-going"),
+        fake_stdout="detailed diagnostic line",
+    )
+
+    assert completed.returncode == 3
+    assert "PASS > uv run ruff format --check ." in completed.stdout
+    assert "FAIL > uv run ruff check . (exit 3)" in completed.stdout
+    assert "detailed diagnostic line" not in completed.stdout
+    assert "detailed diagnostic line" in completed.stderr
+
+
+def test_suppression_check_python(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "base", "check")
+    src = project / "src" / "demo"
+    src.mkdir(parents=True)
+    (src / "allowed.py").write_text(
+        "x = 1  # type: ignore[assignment]\ny = 2  # noqa: E501\n",
+        encoding="utf-8",
+    )
+
+    clean = _run(bin_dir, project, "check", args=("--fast", "--quiet"))
+    assert clean.returncode == 0, clean.stderr
+
+    (src / "bad.py").write_text(
+        "from typing import Any, cast\na = cast(Any, 1)\nb = 2  # type: ignore\nc = 3  # noqa\n",
+        encoding="utf-8",
+    )
+    failed = _run(bin_dir, project, "check", args=("--fast", "--quiet"))
+    assert failed.returncode == 1
+    assert "cast(Any" in failed.stderr
+    assert "type: ignore" in failed.stderr
+    assert "noqa" in failed.stderr
+
+
+def test_suppression_check_typescript(tmp_path: Path) -> None:
+    bin_dir, _ = _fake_tools(tmp_path)
+    project = _project(tmp_path, "web", "check")
+    src = project / "frontend" / "src"
+    (src / "test").mkdir(parents=True)
+    (src / "App.test.tsx").write_text("const x = 1 as unknown as string;\n", encoding="utf-8")
+    (src / "foo.spec.ts").write_text("// eslint-disable-next-line\n", encoding="utf-8")
+    (src / "types.d.ts").write_text("const y = 1 as unknown as string;\n", encoding="utf-8")
+    (src / "test" / "setup.ts").write_text("const z = 1 as unknown as string;\n", encoding="utf-8")
+
+    clean = _run(bin_dir, project, "check", args=("--frontend", "--fast", "--quiet"))
+    assert clean.returncode == 0, clean.stderr
+
+    (src / "bad.ts").write_text(
+        "export const a = 1 as unknown as string;\n// eslint-disable-next-line\n",
+        encoding="utf-8",
+    )
+    failed = _run(bin_dir, project, "check", args=("--frontend", "--fast", "--quiet"))
+    assert failed.returncode == 1
+    assert "as unknown as" in failed.stderr
+    assert "eslint-disable" in failed.stderr
 
 
 def _dev_project(case_dir: Path, template_profile: str) -> Path:
@@ -707,3 +925,132 @@ def test_web_dev_sigint_terminates_both(tmp_path: Path) -> None:
     npm_pid = int((pid_dir / "npm.pid").read_text(encoding="utf-8"))
     assert _wait_for_pid_gone(uv_pid)
     assert _wait_for_pid_gone(npm_pid)
+
+
+def _sync_fake_tools(case_dir: Path, *, dts_output: str = "export type A = string;\r\n") -> Path:
+    bin_dir = case_dir / "bin"
+    source_dir = case_dir / "fakes"
+    bin_dir.mkdir(parents=True)
+    source_dir.mkdir()
+    uv_body = "import json, sys\nprint(json.dumps({'openapi': '3.1.0', 'paths': {}}))\n"
+    npm_body = (
+        "import pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        f"out.write_bytes({dts_output.encode('utf-8')!r})\n"
+    )
+    for tool, body in (("uv", uv_body), ("npm", npm_body)):
+        if sys.platform == "win32":
+            source = source_dir / f"{tool}.py"
+            source.write_text(body, encoding="utf-8")
+            shim = f'@"{sys.executable}" "{source}" %*\r\n@exit /b %errorlevel%\r\n'
+            (bin_dir / f"{tool}.cmd").write_bytes(shim.encode())
+        else:
+            script = bin_dir / tool
+            script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+            script.chmod(0o755)
+    return bin_dir
+
+
+def _sync_project(case_dir: Path) -> Path:
+    project = case_dir / "project"
+    (project / "scripts").mkdir(parents=True)
+    pkg = project / "backend" / "src" / "demo_backend"
+    pkg.mkdir(parents=True)
+    (pkg / "main.py").write_text("app = object()\n", encoding="utf-8")
+    (project / "frontend").mkdir()
+    shutil.copyfile(
+        TEMPLATES / "web" / "sync_api_types.py",
+        project / "scripts" / "sync_api_types.py",
+    )
+    return project
+
+
+def test_sync_api_types_writes_schema_normalized_lf(tmp_path: Path) -> None:
+    bin_dir = _sync_fake_tools(tmp_path, dts_output="export type Health = string;\r\n")
+    project = _sync_project(tmp_path)
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "sync_api_types.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    schema = project / "frontend" / "src" / "api" / "schema.d.ts"
+    assert schema.read_bytes() == b"export type Health = string;\n"
+
+
+def test_sync_api_types_check_passes_when_in_sync(tmp_path: Path) -> None:
+    bin_dir = _sync_fake_tools(tmp_path, dts_output="export type Health = string;\n")
+    project = _sync_project(tmp_path)
+    schema = project / "frontend" / "src" / "api" / "schema.d.ts"
+    schema.parent.mkdir(parents=True)
+    schema.write_text("export type Health = string;\n", encoding="utf-8")
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "sync_api_types.py"), "--check"],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_sync_api_types_check_fails_when_stale_or_missing(tmp_path: Path) -> None:
+    bin_dir = _sync_fake_tools(tmp_path, dts_output="export type Health = string;\n")
+    project = _sync_project(tmp_path)
+
+    missing = subprocess.run(
+        [sys.executable, str(project / "scripts" / "sync_api_types.py"), "--check"],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 1
+    assert "uv run scripts/sync_api_types.py" in missing.stderr
+
+    schema = project / "frontend" / "src" / "api" / "schema.d.ts"
+    schema.parent.mkdir(parents=True)
+    schema.write_text("export type Health = number;\n", encoding="utf-8")
+    stale = subprocess.run(
+        [sys.executable, str(project / "scripts" / "sync_api_types.py"), "--check"],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stale.returncode == 1
+    assert "out of sync" in stale.stderr
+
+
+def test_sync_api_types_errors_when_backend_package_missing(tmp_path: Path) -> None:
+    bin_dir = _sync_fake_tools(tmp_path)
+    project = tmp_path / "project"
+    (project / "scripts").mkdir(parents=True)
+    (project / "backend" / "src").mkdir(parents=True)
+    (project / "frontend").mkdir()
+    shutil.copyfile(
+        TEMPLATES / "web" / "sync_api_types.py",
+        project / "scripts" / "sync_api_types.py",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(project / "scripts" / "sync_api_types.py")],
+        cwd=project,
+        env=_dev_env(bin_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode != 0
+    assert "backend package" in completed.stderr.lower()
