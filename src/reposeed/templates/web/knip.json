@@ -1,0 +1,4 @@
+{
+  "ignore": ["src/api/schema.d.ts", "coverage/**"],
+  "ignoreDependencies": ["openapi-typescript", "tailwindcss"]
+}

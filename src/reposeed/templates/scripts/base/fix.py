@@ -6,10 +6,11 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +27,12 @@ def main() -> None:
             Step(("uv", "run", "ruff", "format", ".")),
             Step(("uv", "run", "ruff", "check", ".")),
             Step(("uv", "run", "pyright")),
-            Step(("uv", "run", "pytest")),
+            Step(
+                ("check-suppressions", "src"),
+                check_fn=lambda: check_suppressions(ROOT / "src", mode="py"),
+            ),
+            Step(("uv", "run", "pytest"), fast=False),
+            Step(("uv", "run", "vulture"), fast=False),
         ],
         description="Apply automatic fixes, then run the checks.",
     )

@@ -55,6 +55,12 @@ jobs:
       - name: Type check
         run: uv run pyright
 
+      - name: Suppression check
+        run: uv run scripts/check.py --fast --quiet
+
+      - name: Vulture dead-code check
+        run: uv run --locked vulture
+
       - name: Unit, snapshot and wheel tests
         run: uv run pytest
 

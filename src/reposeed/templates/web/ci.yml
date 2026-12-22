@@ -48,6 +48,10 @@ jobs:
         working-directory: backend
         run: uv run --locked pytest
 
+      - name: Vulture
+        working-directory: backend
+        run: uv run --locked vulture
+
   frontend:
     runs-on: ubuntu-latest
 
@@ -78,3 +82,40 @@ __CI_FRONTEND_TEST_STEPS__
       - name: Frontend build
         working-directory: frontend
         run: npm run build
+
+      - name: Frontend dead-code check
+        working-directory: frontend
+        run: npm run knip
+
+  contract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        working-directory: backend
+        run: uv python install
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked --dev
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Check API types are in sync
+        run: uv run scripts/sync_api_types.py --check

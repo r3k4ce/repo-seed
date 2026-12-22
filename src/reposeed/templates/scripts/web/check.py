@@ -6,10 +6,11 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,11 +29,26 @@ def main() -> None:
             Step(("uv", "run", "ruff", "format", "--check", ".", "../scripts"), BACKEND, "backend"),
             Step(("uv", "run", "ruff", "check", ".", "../scripts"), BACKEND, "backend"),
             Step(("uv", "run", "pyright"), BACKEND, "backend"),
-            Step(("uv", "run", "pytest"), BACKEND, "backend"),
+            Step(
+                ("check-suppressions", "src"),
+                BACKEND,
+                "backend",
+                check_fn=lambda: check_suppressions(BACKEND / "src", mode="py"),
+            ),
+            Step(("uv", "run", "pytest"), BACKEND, "backend", fast=False),
+            Step(("uv", "run", "vulture"), BACKEND, "backend", fast=False),
             Step(("npm", "run", "lint"), FRONTEND, "frontend"),
             Step(("npm", "run", "typecheck"), FRONTEND, "frontend"),
-            Step(("npm", "run", "test"), FRONTEND, "frontend"),
-            Step(("npm", "run", "build"), FRONTEND, "frontend"),
+            Step(
+                ("check-suppressions", "src"),
+                FRONTEND,
+                "frontend",
+                check_fn=lambda: check_suppressions(FRONTEND / "src", mode="ts"),
+            ),
+            Step(("npm", "run", "test"), FRONTEND, "frontend", fast=False),
+            Step(("npm", "run", "knip"), FRONTEND, "frontend", fast=False),
+            Step(("npm", "run", "build"), FRONTEND, "frontend", fast=False),
+            Step(("uv", "run", "scripts/sync_api_types.py", "--check"), ROOT, None, fast=False),
         ],
         description="Run the project checks.",
     )

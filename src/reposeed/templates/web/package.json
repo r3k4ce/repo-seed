@@ -9,6 +9,7 @@
     "lint": "eslint . --max-warnings=0",
     "lint:fix": "eslint . --fix",
     "typecheck": "tsc -b",
+    "knip": "knip",
     "test": "vitest run --coverage",
     "test:watch": "vitest",__PACKAGE_PLAYWRIGHT_SCRIPT__
     "preview": "vite preview"
@@ -35,6 +36,8 @@
     "eslint-plugin-react-refresh": "__PIN_NPM_ESLINT_PLUGIN_REACT_REFRESH__",
     "globals": "__PIN_NPM_GLOBALS__",
     "jsdom": "__PIN_NPM_JSDOM__",
+    "knip": "__PIN_NPM_KNIP__",
+    "openapi-typescript": "__PIN_NPM_OPENAPI_TYPESCRIPT__",
     "tailwindcss": "__PIN_NPM_TAILWINDCSS__",
     "typescript": "__PIN_NPM_TYPESCRIPT__",
     "typescript-eslint": "__PIN_NPM_TYPESCRIPT_ESLINT__",

@@ -17,14 +17,37 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest==9.1.1",
+    "pytest-cov==7.1.0",
     "ruff==0.16.9",
     "pyright==1.1.414",
+    "pre-commit==4.6.2",
+    "detect-secrets==1.5.0",
+    "vulture==2.16",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["e2e: real-tool scaffolds (slow)"]
-addopts = "-m 'not e2e'"
+addopts = "-m 'not e2e' -ra --strict-markers --strict-config --cov --cov-report=term-missing:skip-covered --cov-report=xml"
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+omit = [
+    ".venv/*",
+    "tests/*",
+    "src/reposeed/templates/*",
+    "src/reposeed/__main__.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+]
 
 [tool.ruff]
 line-length = 100
@@ -73,6 +96,7 @@ select = [
     "PIE",
     "PGH003",
     "PGH004",
+    "TID252",
 ]
 
 [tool.ruff.lint.mccabe]
@@ -81,10 +105,16 @@ max-complexity = 10
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["PLR0913"]
 
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
 [tool.pyright]
-include = ["src"]
-# Same template exclusions as Ruff: templates/scripts/*/dev.py are type-checked directly,
-# while rendered check.py and fix.py scripts are checked by tests/test_script_templates.py.
+include = ["src", "tests", "scripts"]
+# Same template exclusions as Ruff: templates/scripts/*/dev.py and sync_api_types.py are
+# type-checked directly, while rendered check.py and fix.py scripts are checked by
+# tests/test_script_templates.py.
 exclude = [
     "src/reposeed/templates/base",
     "src/reposeed/templates/common",
@@ -98,6 +128,46 @@ exclude = [
     "src/reposeed/templates/scripts/web/fix.py",
     "src/reposeed/templates/scripts/game/check.py",
     "src/reposeed/templates/scripts/game/fix.py",
+    "tests/snapshots",
+    ".venv",
+    ".pytest_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "**/__pycache__",
+    "**/*.egg-info",
 ]
 typeCheckingMode = "strict"
 pythonVersion = "3.10"
+reportMissingTypeStubs = false
+venvPath = "."
+venv = ".venv"
+
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportUnknownParameterType = false
+reportUnknownArgumentType = false
+reportUnknownVariableType = false
+reportUnknownMemberType = false
+reportUnknownLambdaType = false
+reportMissingParameterType = false
+reportMissingTypeArgument = false
+reportPrivateUsage = false
+reportUntypedFunctionDecorator = false
+reportUntypedClassDecorator = false
+reportUntypedBaseClass = false
+reportUnusedFunction = false
+
+[tool.vulture]
+min_confidence = 80
+paths = ["src/reposeed", "scripts"]
+exclude = [
+    "src/reposeed/templates/base",
+    "src/reposeed/templates/common",
+    "src/reposeed/templates/desktop",
+    "src/reposeed/templates/game",
+    "src/reposeed/templates/web",
+    ".venv",
+    "tests",
+]
