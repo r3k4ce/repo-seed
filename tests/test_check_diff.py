@@ -287,3 +287,128 @@ def test_subcommand_help(capsys: pytest.CaptureFixture[str], subcommand: str) ->
     out = capsys.readouterr().out
     assert f"reposeed {subcommand}" in out
     assert "--only" in out
+
+
+def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlinks unavailable on this platform: {error}")
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_inspect_rejects_file_symlink_escaping_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    secret = tmp_path / "outside_secret.txt"
+    canary = "TOP_SECRET_CANARY_VALUE_98765"
+    secret.write_text(f"{canary}\n", encoding="utf-8")
+
+    editorconfig = project / ".editorconfig"
+    editorconfig.unlink()
+    _make_symlink(editorconfig, secret)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", ".editorconfig"]) == 1
+    captured = capsys.readouterr()
+    assert canary not in captured.out
+    assert canary not in captured.err
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_inspect_rejects_symlinked_parent_directory_escaping_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    outside_scripts = tmp_path / "outside_scripts"
+    outside_scripts.mkdir()
+    canary = "OUTSIDE_DIR_CANARY_VALUE_54321"
+    (outside_scripts / "check.py").write_text(f"# {canary}\n", encoding="utf-8")
+
+    scripts_dir = project / "scripts"
+    for child in scripts_dir.iterdir():
+        child.unlink()
+    scripts_dir.rmdir()
+    _make_symlink(scripts_dir, outside_scripts, target_is_directory=True)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", "scripts/check.py"]) == 1
+    captured = capsys.readouterr()
+    assert canary not in captured.out
+    assert canary not in captured.err
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_inspect_rejects_symlinked_append_file_escaping_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    secret = tmp_path / "outside_pyproject.toml"
+    canary = "APPEND_CANARY_VALUE_11111"
+    secret.write_text(f"# {canary}\n", encoding="utf-8")
+
+    pyproject = project / "pyproject.toml"
+    pyproject.unlink()
+    _make_symlink(pyproject, secret)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", "pyproject.toml"]) == 1
+    captured = capsys.readouterr()
+    assert canary not in captured.out
+    assert canary not in captured.err
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_inspect_rejects_dangling_symlink_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    editorconfig = project / ".editorconfig"
+    editorconfig.unlink()
+    _make_symlink(editorconfig, tmp_path / "missing_target.txt")
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", ".editorconfig"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_inspect_rejects_symlinked_metadata_escaping_root(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    outside_meta = tmp_path / "outside_reposeed.json"
+    outside_meta.write_bytes((project / METADATA_FILE).read_bytes())
+    (project / METADATA_FILE).unlink()
+    _make_symlink(project / METADATA_FILE, outside_meta)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+
+
+def test_inspect_works_under_symlinked_root_ancestor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _scaffold(tmp_path / "real_root")
+    link_root = tmp_path / "link_root"
+    _make_symlink(link_root, tmp_path / "real_root", target_is_directory=True)
+    linked_project = link_root / "project"
+    capsys.readouterr()
+
+    assert main(["check", str(linked_project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    assert main(["diff", str(linked_project)]) == 0
+    assert capsys.readouterr().out == ""

@@ -198,3 +198,39 @@ def test_metadata_playwright_explicit_and_legacy(tmp_path: Path) -> None:
     payload["profile"] = "game"
     (legacy_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
     assert load_metadata(legacy_dir).options.playwright is None
+
+
+def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlinks unavailable on this platform: {error}")
+
+
+def test_load_metadata_rejects_symlink_escaping_root(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(_valid_payload()), encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _make_symlink(repo / METADATA_FILE, outside)
+
+    with pytest.raises(MetadataError, match=r"Refusing to follow symlink"):
+        load_metadata(repo)
+
+
+def test_load_metadata_rejects_dangling_symlink(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _make_symlink(repo / METADATA_FILE, tmp_path / "does_not_exist.json")
+
+    with pytest.raises(MetadataError, match=r"Refusing to follow symlink"):
+        load_metadata(repo)
+
+
+def test_load_metadata_allows_symlinked_root_ancestor(tmp_path: Path) -> None:
+    _scaffold(tmp_path / "real_parent")
+    link_parent = tmp_path / "link_parent"
+    _make_symlink(link_parent, tmp_path / "real_parent", target_is_directory=True)
+
+    metadata = load_metadata(link_parent / "project")
+    assert metadata.profile == "base"
