@@ -11,6 +11,10 @@ test("starts the Phaser scene and shows backend state", async ({ page }) => {
   await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "demo-app" })).toBeVisible();
-  await expect(page.locator("#backend-status")).toHaveText("Backend: ready");
+  const status = page.locator("#backend-status");
+  await expect(status).toHaveAttribute("role", "status");
+  await expect(status).toHaveAttribute("aria-live", "polite");
+  await expect(status).toHaveAttribute("aria-atomic", "true");
+  await expect(status).toHaveText("Backend: ready");
   await expect(page.locator("canvas")).toBeVisible();
 });
