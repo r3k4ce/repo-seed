@@ -1772,8 +1772,8 @@ def test_create_skips_redundant_final_sync_before_commit(
 
     monkeypatch.setattr(RollbackTracker, "sync", counting_sync)
     _create(BASE, project)
-    # _init_python + 2 uv_adds + _write_files + _install_frontend = 5 (no 6th sync after hooks).
-    assert sync_calls == 5
+    # _init_python + 2 uv_adds + _write_files = 4 (no 5th sync after hooks).
+    assert sync_calls == 4
 
 
 @pytest.mark.parametrize("name", sorted(PROFILES))
