@@ -18,6 +18,12 @@ Operational guide for AI coding agents working in this repository.
 - `frontend/src/` — React + TypeScript app
 - `frontend/src/env.ts` — typed Vite env helper (`VITE_*` vars)
 - `scripts/` — standalone verification and dev runners
+- `CHANGELOG.md` — GitHub-compatible changelog (`Keep a Changelog`)
+
+## Versioning & Changelog
+
+- Record notable changes under `## [Unreleased]` in `CHANGELOG.md` at a reasonable cadence (completed features, fixes, or milestones — not trivial edits).
+- Use the `__INITIAL_VERSION__` version format and `v<version>` GitHub release tags; keep `frontend/package.json` valid 3-part SemVer when cutting a release.
 
 ## Dependencies & Generated Metadata
 

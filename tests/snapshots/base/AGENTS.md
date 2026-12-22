@@ -15,6 +15,12 @@ Operational guide for AI coding agents working in this repository.
 - `src/demo_app/config.py` — typed settings loaded via `python-dotenv`
 - `tests/` — pytest suite (relaxed Pyright fixture rules; `src/` and `scripts/` stay strict)
 - `scripts/` — standalone verification and dev runners
+- `CHANGELOG.md` — GitHub-compatible changelog (`Keep a Changelog`)
+
+## Versioning & Changelog
+
+- Record notable changes under `## [Unreleased]` in `CHANGELOG.md` at a reasonable cadence (completed features, fixes, or milestones — not trivial edits).
+- Use the `0.0.0` version format and `v<version>` GitHub release tags; bump `pyproject.toml` when cutting a release section.
 
 ## Dependencies & Generated Metadata
 

@@ -172,6 +172,8 @@ def _context(
         "PYTHON_VERSION": options.python,
         "RUFF_TARGET": ruff_target,
         "TYPE_MODE": options.type_mode,
+        "INITIAL_VERSION": options.version_format,
+        "NPM_INITIAL_VERSION": "0.0.0",
     }
     context.update({f"PIN_{key}": value for key, value in versions.items()})
     context.update(profile.template_context)
@@ -417,11 +419,23 @@ def _init_python_command(profile: Profile, options: "Options", project: str) -> 
     return init
 
 
+def _set_initial_pyproject_version(pyproject: Path, version: str) -> None:
+    if not pyproject.is_file():
+        return
+    text = pyproject.read_bytes().decode("utf-8")
+    updated = text.replace('version = "0.1.0"', f'version = "{version}"', 1)
+    if updated != text:
+        write_file(pyproject, updated)
+
+
 def _init_python(
     profile: Profile, options: "Options", project: str, runner: Runner, root: Path
 ) -> None:
     init = _init_python_command(profile, options, project)
     runner.run(init, root)
+    _set_initial_pyproject_version(
+        _python_dir(profile, root) / "pyproject.toml", options.version_format
+    )
     if profile.layout == "single":
         return
     # The repository is the root folder, so git is set up here only after uv init succeeds.

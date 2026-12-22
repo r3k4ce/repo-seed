@@ -58,7 +58,11 @@ def _format_bool(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options | None":
+def prompt_options(
+    defaults: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+) -> "Options | None":
     """Prompt the user step-by-step for scaffold options and confirm before running.
 
     Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
@@ -73,6 +77,7 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
     profile = _prompt_choice("Profile", tuple(PROFILES), defaults.profile)
     python = _prompt_python(defaults.python)
     type_mode = _prompt_choice("Pyright type mode", type_modes, defaults.type_mode)
+    version_format = _prompt_choice("Version format", version_formats, defaults.version_format)
 
     use_git = _prompt_bool("Initialize git repository?", default=not defaults.no_git)
     install_hooks = _prompt_bool("Install pre-commit hooks?", default=not defaults.no_install_hooks)
@@ -97,6 +102,7 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
         no_install_hooks=not install_hooks,
         no_github_actions=not github_actions,
         playwright=playwright,
+        version_format=version_format,
     )
 
     print("\nSummary:")
@@ -104,6 +110,7 @@ def prompt_options(defaults: "Options", type_modes: Sequence[str]) -> "Options |
     print(f"  Profile:        {chosen.profile}")
     print(f"  Python version: {chosen.python}")
     print(f"  Pyright mode:   {chosen.type_mode}")
+    print(f"  Version format: {chosen.version_format}")
     print(f"  Git init:       {_format_bool(not chosen.no_git)}")
     print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
     print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")

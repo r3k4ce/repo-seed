@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from reposeed import __version__
-from reposeed.cli import TYPE_MODES, Options
+from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
 from reposeed.profiles import PROFILES, Profile, include_file, uses_playwright
 from reposeed.render import read_template, write_file
 from reposeed.versions import VersionsError
@@ -84,6 +84,7 @@ def format_metadata(metadata: Metadata) -> str:
         "no_git": metadata.options.no_git,
         "no_install_hooks": metadata.options.no_install_hooks,
         "no_github_actions": metadata.options.no_github_actions,
+        "version_format": metadata.options.version_format,
     }
     if metadata.options.playwright is not None:
         options_payload["playwright"] = metadata.options.playwright
@@ -200,6 +201,15 @@ def load_metadata(root: Path) -> Metadata:
     playwright: bool | None = None
     if "playwright" in raw_options:
         playwright = _require_bool(raw_options, "playwright")
+    version_format = DEFAULT_VERSION_FORMAT
+    if "version_format" in raw_options:
+        version_format = _require_str(raw_options, "version_format")
+        if version_format not in VERSION_FORMATS:
+            known_formats = ", ".join(VERSION_FORMATS)
+            raise MetadataError(
+                f"{METADATA_FILE}: invalid options.version_format '{version_format}' "
+                f"(expected one of: {known_formats})."
+            )
     options = Options(
         name=_require_str(raw_options, "name"),
         python=_require_str(raw_options, "python"),
@@ -209,6 +219,7 @@ def load_metadata(root: Path) -> Metadata:
         no_install_hooks=_require_bool(raw_options, "no_install_hooks"),
         no_github_actions=_require_bool(raw_options, "no_github_actions"),
         playwright=playwright,
+        version_format=version_format,
     )
 
     return Metadata(

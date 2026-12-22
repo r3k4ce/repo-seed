@@ -18,9 +18,11 @@ if TYPE_CHECKING:
     from reposeed.create import ScaffoldError
 
 TYPE_MODES = ("off", "basic", "standard", "strict")
+VERSION_FORMATS = ("0.0.0", "0.0")
 DEFAULT_PYTHON = "3.12"
 DEFAULT_TYPE_MODE = "strict"
 DEFAULT_PROFILE = "base"
+DEFAULT_VERSION_FORMAT = "0.0.0"
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class Options:
     name_from_cwd: bool = False
     dry_run: bool = False
     playwright: bool | None = None
+    version_format: str = DEFAULT_VERSION_FORMAT
 
 
 def _help_epilog() -> str:
@@ -88,6 +91,15 @@ def _parser() -> argparse.ArgumentParser:
         choices=TYPE_MODES,
         default=None,
         help="Pyright type-checking strictness (from off to strict). Defaults to strict.",
+    )
+    parser.add_argument(
+        "--version-format",
+        choices=VERSION_FORMATS,
+        default=None,
+        help=(
+            "Initial version format for CHANGELOG.md and pyproject.toml "
+            "(0.0.0 or 0.0). Defaults to 0.0.0."
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -164,6 +176,7 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
     python: str | None = namespace.python
     type_mode: str | None = namespace.type_mode
     profile: str | None = namespace.profile
+    version_format: str | None = namespace.version_format
     return Options(
         name=resolved_name,
         python=python if python is not None else DEFAULT_PYTHON,
@@ -178,6 +191,7 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
         name_from_cwd=name is None,
         dry_run=bool(namespace.dry_run),
         playwright=namespace.playwright,
+        version_format=version_format if version_format is not None else DEFAULT_VERSION_FORMAT,
     )
 
 
@@ -190,6 +204,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.name is not None,
             namespace.python is not None,
             namespace.type_mode is not None,
+            namespace.version_format is not None,
             namespace.profile is not None,
             namespace.no_git,
             namespace.no_install_hooks,
@@ -366,7 +381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cwd, home = Path.cwd(), Path.home()
         options = _options_from_namespace(namespace, cwd)
         if _should_prompt(namespace) and _is_interactive():
-            prompted = prompt_options(options, TYPE_MODES)
+            prompted = prompt_options(options, TYPE_MODES, VERSION_FORMATS)
             if prompted is None:
                 print("Aborted.")
                 return 130

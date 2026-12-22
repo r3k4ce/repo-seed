@@ -511,7 +511,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["", "", "", "", "", "", "", ""])
+    answers = iter(["", "", "", "", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     seen: list[Options] = []
@@ -531,6 +531,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
             keep_on_error=False,
             force=False,
             name_from_cwd=True,
+            version_format="0.0.0",
         )
     ]
     out = capsys.readouterr().out
@@ -538,6 +539,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
         assert profile_name in out
         assert spec.summary in out
     assert "Summary:" in out
+    assert "Version format: 0.0.0" in out
 
 
 def test_main_tty_custom_selections(
@@ -549,7 +551,7 @@ def test_main_tty_custom_selections(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["my-web", "WEB", "3.13", "STRICT", "n", "no", "N", "y", "yes"])
+    answers = iter(["my-web", "WEB", "3.13", "STRICT", "0.0", "n", "no", "N", "y", "yes"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     seen: list[Options] = []
@@ -570,6 +572,7 @@ def test_main_tty_custom_selections(
             force=False,
             name_from_cwd=True,
             playwright=True,
+            version_format="0.0",
         )
     ]
 
@@ -598,7 +601,7 @@ def test_main_tty_playwright_prompt_defaults_and_summary(
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
     prompts: list[str] = []
-    answers = iter(["", profile, "", "", "", "", "", answer, ""])
+    answers = iter(["", profile, "", "", "", "", "", "", answer, ""])
 
     def fake_input(prompt: str = "") -> str:
         prompts.append(prompt)
@@ -623,6 +626,12 @@ def test_parse_args_playwright_flags() -> None:
     assert parse_args(["--profile", "game", "--no-playwright"]).playwright is False
 
 
+def test_parse_args_version_format_flags() -> None:
+    assert parse_args(["--profile", "base"]).version_format == "0.0.0"
+    assert parse_args(["--profile", "base", "--version-format", "0.0"]).version_format == "0.0"
+    assert parse_args(["--profile", "base", "--version-format", "0.0.0"]).version_format == "0.0.0"
+
+
 def test_main_tty_reprompts_on_invalid_inputs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -642,6 +651,8 @@ def test_main_tty_reprompts_on_invalid_inputs(
             "3.11",  # valid python
             "loose",  # invalid type mode
             "basic",  # valid type mode
+            "1.0",  # invalid version format
+            "0.0",  # valid version format
             "maybe",  # invalid bool for git
             "y",  # valid git
             "",  # hooks -> default
@@ -668,12 +679,14 @@ def test_main_tty_reprompts_on_invalid_inputs(
             keep_on_error=False,
             force=False,
             name_from_cwd=True,
+            version_format="0.0",
         )
     ]
     out = capsys.readouterr().out
     assert "Invalid choice 'invalid-profile'. Choose one of: base, desktop, web, game." in out
     assert "Invalid Python version 'not-a-version'." in out
     assert "Invalid choice 'loose'. Choose one of: off, basic, standard, strict." in out
+    assert "Invalid choice '1.0'. Choose one of: 0.0.0, 0.0." in out
     assert "Please answer 'y' or 'n'." in out
 
 
@@ -687,7 +700,7 @@ def test_main_tty_abort_on_decline_confirmation(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["", "", "", "", "", "", "", "n"])
+    answers = iter(["", "", "", "", "", "", "", "", "n"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
@@ -711,6 +724,7 @@ def test_main_tty_abort_on_decline_confirmation(
         ["--no-git"],
         ["--playwright"],
         ["--no-playwright"],
+        ["--version-format", "0.0"],
         ["--name", "demo"],
     ],
 )

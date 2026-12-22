@@ -95,6 +95,7 @@ SINGLE_SHARED_FILES = (
     FileSpec("scripts/base/fix.py", "scripts/fix.py"),
     FileSpec("scripts/base/dev.py", "scripts/dev.py"),
     FileSpec("base/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
+    FileSpec("common/CHANGELOG.md", "CHANGELOG.md"),
 )
 """Files shared by single-layout profiles (``base``, ``desktop``)."""
 
@@ -186,6 +187,7 @@ SPLIT_SHARED_FILES = (
     FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts", when="playwright"),
     ENV_EXAMPLE,
     FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
+    FileSpec("common/CHANGELOG.md", "CHANGELOG.md"),
 )
 
 WEB = Profile(

@@ -42,6 +42,8 @@ def _full_context() -> dict[str, str]:
         "PYTHON_VERSION": "3.12",
         "RUFF_TARGET": "py312",
         "TYPE_MODE": "strict",
+        "INITIAL_VERSION": "0.0.0",
+        "NPM_INITIAL_VERSION": "0.0.0",
     }
     versions = bundled_versions()
     context.update({f"PIN_{key}": value for key, value in versions.items()})

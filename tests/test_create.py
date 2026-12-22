@@ -132,6 +132,7 @@ def test_base_files(tmp_path: Path) -> None:
         ".python-version",
         ".reposeed.json",
         "AGENTS.md",
+        "CHANGELOG.md",
         "README.md",
         "pyproject.toml",
         "scripts/check.py",
@@ -518,6 +519,7 @@ def test_web_files(tmp_path: Path) -> None:
         ".pre-commit-config.yaml",
         ".reposeed.json",
         "AGENTS.md",
+        "CHANGELOG.md",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
@@ -668,6 +670,7 @@ def test_game_files(tmp_path: Path) -> None:
         ".pre-commit-config.yaml",
         ".reposeed.json",
         "AGENTS.md",
+        "CHANGELOG.md",
         "README.md",
         "backend/.python-version",
         "backend/README.md",
@@ -777,7 +780,9 @@ def test_desktop_files(tmp_path: Path) -> None:
     # desktop (ported from new-project.ps1) differs from base in these shared files.
     expected = {
         **base,
-        "AGENTS.md": read_template("desktop/AGENTS.md").replace("__PACKAGE_NAME__", "demo_app"),
+        "AGENTS.md": read_template("desktop/AGENTS.md")
+        .replace("__PACKAGE_NAME__", "demo_app")
+        .replace("__INITIAL_VERSION__", "0.0.0"),
         "README.md": base["README.md"]
         .replace(
             "Tests live in tests/.",
@@ -854,7 +859,45 @@ def test_agents_md_generated_and_concise(tmp_path: Path, profile: str) -> None:
     assert "# type: ignore" in agents
     assert "# noqa" in agents
     assert "@ts-expect-error" in agents
+    assert "CHANGELOG.md" in agents
+    assert "## [Unreleased]" in agents
     assert "__" not in agents.replace("__init__", "").replace("__main__", "")
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+def test_changelog_and_initial_version_defaults(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile), project)
+    changelog = (project / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "# Changelog" in changelog
+    assert "## [Unreleased]" in changelog
+    assert "## [0.0.0]" in changelog
+    assert "v0.0.0" in changelog
+    assert "__" not in changelog
+    pyproject_rel = "pyproject.toml" if profile in ("base", "desktop") else "backend/pyproject.toml"
+    pyproject = (project / pyproject_rel).read_text(encoding="utf-8")
+    assert 'version = "0.0.0"' in pyproject
+    if profile in ("web", "game"):
+        package = json.loads((project / "frontend/package.json").read_text(encoding="utf-8"))
+        assert package["version"] == "0.0.0"
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_version_format_two_part(tmp_path: Path, profile: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile, version_format="0.0"), project)
+    changelog = (project / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.0]" in changelog
+    assert "v0.0" in changelog
+    pyproject_rel = "pyproject.toml" if profile == "base" else "backend/pyproject.toml"
+    pyproject = (project / pyproject_rel).read_text(encoding="utf-8")
+    assert 'version = "0.0"' in pyproject
+    agents = (project / "AGENTS.md").read_text(encoding="utf-8")
+    assert "0.0" in agents
+    assert "CHANGELOG.md" in agents
+    if profile == "web":
+        package = json.loads((project / "frontend/package.json").read_text(encoding="utf-8"))
+        assert package["version"] == "0.0.0"
 
 
 @pytest.mark.parametrize("profile", list(PROFILES))

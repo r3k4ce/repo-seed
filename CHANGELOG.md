@@ -7,6 +7,16 @@ See the README for the current project description and usage.
 
 ### Added
 
+- GitHub-compatible `CHANGELOG.md` template (Keep a Changelog format) generated in every profile, defaulting to `0.0.0` (`## [Unreleased]` + `## [0.0.0]` and compare/release link hints).
+- Interactive wizard prompt and `--version-format` CLI flag (`0.0.0` or `0.0`, default `0.0.0`) that sets `CHANGELOG.md` and `pyproject.toml` initial version while keeping `frontend/package.json` at valid 3-part SemVer (`0.0.0`).
+- Concise (<60 lines) profile-specific `AGENTS.md` generated in `base`, `desktop`, `web`, and `game` with commands, directory map, anti-cheat guardrails, and `CHANGELOG.md` maintenance guidance; added root `AGENTS.md` for `repo-seed` itself.
+- Typed config defaults: `src/<package>/config.py` (`Settings` dataclass + `python-dotenv`) for `base`/`desktop`, `backend/src/<pkg>/config.py` (`pydantic-settings==2.16.4`) and `frontend/src/env.ts` for `web`/`game`.
+- Secret-scanning pre-commit hook via pinned `detect-secrets==1.5.0` (`detect-secrets-hook --no-verify`, excluding `uv.lock` and `package-lock.json`).
+- FastAPI OpenAPI → TypeScript contract sync (`scripts/sync_api_types.py` using `openapi-typescript==7.13.0`), starter `frontend/src/api/schema.d.ts`, `check.py`/`fix.py` integration, and CI `contract` job for `web` and `game`.
+- Dead-code detection via `vulture==2.16` (Python, `--min-confidence 80`) and `knip==6.57.0` (frontend TS/JS), plus `TID252` (Ruff) and `no-restricted-imports` (ESLint) boundary rules.
+- `--fast` and `-q`/`--quiet` flags and in-process `src/` suppression checks (`cast(Any`, bare `# type: ignore`, bare `# noqa`, `as unknown as`, `eslint-disable`) in generated `scripts/{check,fix}.py`.
+- `repo-seed` now dogfoods its own `base`-profile tooling (`scripts/{check,fix}.py`, `.pre-commit-config.yaml`, `.editorconfig`, Pyright covering `tests/` and `scripts/`, `vulture`, `detect-secrets`, and `pytest-cov`).
+
 - `versions.env` (now `src/reposeed/versions.env`): a single manifest of
   exact, tested versions for every package RepoSeed installs, plus minimum
   `uv` and Node.js versions.

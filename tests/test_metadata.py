@@ -59,6 +59,7 @@ def test_metadata_written_and_deterministic(tmp_path: Path, profile: str) -> Non
         "no_git": False,
         "no_install_hooks": False,
         "no_github_actions": False,
+        "version_format": "0.0.0",
     }
 
     metadata = load_metadata(project)
@@ -157,6 +158,10 @@ def _valid_payload() -> dict[str, object]:
             lambda d: {**d, "options": {**d["options"], "playwright": "yes"}},  # type: ignore[dict-item]
             "'playwright' must be a boolean",
         ),
+        (
+            lambda d: {**d, "options": {**d["options"], "version_format": "1.0"}},  # type: ignore[dict-item]
+            "invalid options.version_format",
+        ),
         (lambda d: {**d, "versions": {"PY_RUFF": 123}}, "versions\\['PY_RUFF'\\]"),
     ],
 )
@@ -197,4 +202,6 @@ def test_metadata_playwright_explicit_and_legacy(tmp_path: Path) -> None:
     payload = _valid_payload()
     payload["profile"] = "game"
     (legacy_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
-    assert load_metadata(legacy_dir).options.playwright is None
+    legacy_meta = load_metadata(legacy_dir)
+    assert legacy_meta.options.playwright is None
+    assert legacy_meta.options.version_format == "0.0.0"
