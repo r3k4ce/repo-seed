@@ -6,6 +6,7 @@ import os
 import stat
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import cast
 
 MARKER_NAME = ".reposeed-incomplete"
 
@@ -22,6 +23,19 @@ def _snapshot_paths(root: Path) -> set[str]:
     return found
 
 
+def _has_symlink_ancestor(root: Path, parts: tuple[str, ...]) -> bool:
+    """Return ``True`` if any parent segment strictly below ``root`` is a symlink or unreadable."""
+    ancestor = root
+    for part in parts[:-1]:
+        ancestor = ancestor / part
+        try:
+            if ancestor.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _safe_relative(root: Path, rel: str) -> Path | None:
     """Resolve ``rel`` inside ``root`` if it is a safe relative path, else ``None``."""
     if not rel or rel == MARKER_NAME:
@@ -36,7 +50,14 @@ def _safe_relative(root: Path, rel: str) -> Path | None:
     candidate = root.joinpath(*posix.parts)
     try:
         candidate.relative_to(root)
-    except ValueError:
+        resolved_root = root.resolve()
+    except (OSError, ValueError):
+        return None
+    if _has_symlink_ancestor(root, posix.parts):
+        return None
+    try:
+        candidate.parent.resolve().relative_to(resolved_root)
+    except (OSError, ValueError):
         return None
     return candidate
 
@@ -104,7 +125,7 @@ def _remove_tree(path: Path) -> None:
 
 def _read_marker_entries(marker: Path) -> list[str]:
     """Read recorded relative paths from ``marker``, returning an empty list if unreadable."""
-    if not marker.is_file():
+    if marker.is_symlink() or not marker.is_file():
         return []
     try:
         data: object = json.loads(marker.read_text(encoding="utf-8"))
@@ -112,10 +133,10 @@ def _read_marker_entries(marker: Path) -> list[str]:
         return []
     if not isinstance(data, dict):
         return []
-    created: object = data.get("created")  # type: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    created: object = cast(dict[object, object], data).get("created")
     if not isinstance(created, list):
         return []
-    return [entry for entry in created if isinstance(entry, str)]  # type: ignore[reportUnknownVariableType]
+    return [entry for entry in cast(list[object], created) if isinstance(entry, str)]
 
 
 def _depth_desc_order(paths: Sequence[str]) -> list[str]:
@@ -123,6 +144,20 @@ def _depth_desc_order(paths: Sequence[str]) -> list[str]:
     indexed = list(enumerate(paths))
     indexed.sort(key=lambda item: (-len(PurePosixPath(item[1]).parts), -item[0]))
     return [rel for _, rel in indexed]
+
+
+def _restore_backup(target: Path, content: bytes) -> bool:
+    """Write backed-up ``content`` to ``target`` unless ``target`` is a symlink."""
+    try:
+        if target.is_symlink():
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            _make_writable(target)
+        target.write_bytes(content)
+    except OSError:
+        return False
+    return True
 
 
 def cleanup_incomplete(root: Path, fresh_paths: Sequence[str]) -> None:
@@ -155,6 +190,14 @@ class RollbackTracker:
         """Snapshot pre-existing entries in ``root`` and write the in-progress marker."""
         self._preexisting = _snapshot_paths(self.root)
         self._write_marker(self._created)
+
+    def is_preexisting(self, path: Path) -> bool:
+        """Return whether ``path`` existed below ``root`` when ``start()`` ran."""
+        try:
+            rel = path.relative_to(self.root).as_posix()
+        except ValueError:
+            return False
+        return rel in self._preexisting
 
     def backup(self, path: Path) -> None:
         """Back up ``path`` if it existed before scaffolding and has not been backed up yet."""
@@ -207,6 +250,14 @@ class RollbackTracker:
         if self._discover_created():
             self._write_marker(self._created)
 
+    def restore_backups(self) -> None:
+        """Restore all backed-up pre-existing files to their original contents."""
+        for rel, content in self._backups.items():
+            target = _safe_relative(self.root, rel)
+            if target is None:
+                continue
+            _restore_backup(target, content)
+
     def commit(self) -> None:
         """Remove the in-progress marker after scaffolding succeeds."""
         _remove_entry(self.marker)
@@ -235,12 +286,7 @@ class RollbackTracker:
             target = _safe_relative(self.root, rel)
             if target is None:
                 continue
-            try:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    _make_writable(target)
-                target.write_bytes(content)
-            except OSError:
+            if not _restore_backup(target, content):
                 failed = True
 
         if failed:

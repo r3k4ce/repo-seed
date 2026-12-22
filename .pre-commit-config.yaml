@@ -1,0 +1,45 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-format-check
+        name: ruff format check
+        entry: uv run ruff format --check .
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check .
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: detect-secrets
+        name: detect-secrets
+        entry: uv run detect-secrets-hook --no-verify
+        language: system
+        types: [text]
+        exclude: (^|/)(uv\.lock|package-lock\.json)$
+        stages: [pre-commit]
+
+      - id: pyright
+        name: pyright type check
+        entry: uv run pyright
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: pytest
+        name: pytest
+        entry: uv run pytest
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: vulture
+        name: vulture dead-code check
+        entry: uv run vulture
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

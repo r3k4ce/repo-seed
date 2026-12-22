@@ -43,8 +43,12 @@ def test_dev_pins_match_versions_env() -> None:
     dev = _dev_pins()
     env = _versions_env()
     assert dev["pytest"] == env["PY_PYTEST"]
+    assert dev["pytest-cov"] == env["PY_PYTEST_COV"]
     assert dev["ruff"] == env["PY_RUFF"]
     assert dev["pyright"] == env["PY_PYRIGHT"]
+    assert dev["pre-commit"] == env["PY_PRE_COMMIT"]
+    assert dev["detect-secrets"] == env["PY_DETECT_SECRETS"]
+    assert dev["vulture"] == env["PY_VULTURE"]
 
 
 def test_old_entry_points_removed() -> None:

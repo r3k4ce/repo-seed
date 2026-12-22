@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react";
+import type { components } from "./api/schema";
+import { env } from "./env";
 
-type Health = {
-  status: string;
-  project: string;
-};
+type Health = components["schemas"]["HealthResponse"];
 
 export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
 
   useEffect(() => {
-    fetch("/api/health")
+    fetch(`${env.apiBaseUrl}/api/health`)
       .then((response) => response.json() as Promise<Health>)
       .then(setHealth)
       .catch(() => setHealth({ status: "offline", project: "demo-app" }));

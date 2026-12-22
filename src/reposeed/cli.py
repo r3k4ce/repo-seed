@@ -41,6 +41,7 @@ class Options:
     name_from_cwd: bool = False
     dry_run: bool = False
     playwright: bool | None = None
+    skip_if_exists: bool = False
 
 
 def _help_epilog() -> str:
@@ -116,7 +117,8 @@ def _parser() -> argparse.ArgumentParser:
             f"{_help_epilog()}\n\n"
             "subcommands:\n"
             "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
-            "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project."
+            "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project.\n"
+            "  reposeed update [PATH]  Apply template and pin updates to a generated project."
         ),
     )
     parser.add_argument(
@@ -165,10 +167,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep partial files if scaffolding fails.",
     )
-    parser.add_argument(
+    conflict_group = parser.add_mutually_exclusive_group()
+    conflict_group.add_argument(
         "--force",
         action="store_true",
         help="Clean up leftover scaffold files and overwrite existing project paths.",
+    )
+    conflict_group.add_argument(
+        "--skip-if-exists",
+        action="store_true",
+        help="Scaffold into a non-empty directory without overwriting pre-existing files.",
     )
     parser.add_argument(
         "--defaults",
@@ -253,6 +261,7 @@ def _options_from_namespace(
         name_from_cwd=name is None,
         dry_run=bool(namespace.dry_run),
         playwright=namespace.playwright,
+        skip_if_exists=bool(namespace.skip_if_exists),
     )
 
 
@@ -274,6 +283,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.no_config,
             namespace.keep_on_error,
             namespace.force,
+            namespace.skip_if_exists,
             namespace.dry_run,
         )
     )
@@ -414,6 +424,65 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         return 130
 
 
+def _update_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed update",
+        allow_abbrev=False,
+        description="Apply template and pin updates to a RepoSeed-generated project.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=Path("."),
+        type=Path,
+        metavar="PATH",
+        help="Project directory to update. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned file updates, conflicts, and pin changes without modifying disk.",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Limit updates to matching managed paths, directory prefixes, or globs (repeatable)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow updating a git repository with uncommitted changes.",
+    )
+    return parser
+
+
+def _run_update(args: Sequence[str]) -> int:
+    try:
+        namespace = _update_parser().parse_args(args)
+        target: Path = namespace.path
+        dry_run = bool(namespace.dry_run)
+        only: list[str] = namespace.only
+        allow_dirty = bool(namespace.allow_dirty)
+    except KeyboardInterrupt:
+        return 130
+
+    from reposeed.metadata import MetadataError
+    from reposeed.update import UpdateError, run_update
+
+    try:
+        return run_update(target, only=only, dry_run=dry_run, allow_dirty=allow_dirty)
+    except MetadataError as error:
+        return _fail(2, error)
+    except (UpdateError, VersionsError, TemplateError, OSError) as error:
+        return _fail(1, error)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _run_create(options: Options, cwd: Path, home: Path) -> int:
     from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
@@ -436,6 +505,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] in ("check", "diff"):
         return _run_inspect(raw_args[0], raw_args[1:])
+    if raw_args and raw_args[0] == "update":
+        return _run_update(raw_args[1:])
 
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
