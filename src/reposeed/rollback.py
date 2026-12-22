@@ -191,6 +191,14 @@ class RollbackTracker:
         self._preexisting = _snapshot_paths(self.root)
         self._write_marker(self._created)
 
+    def is_preexisting(self, path: Path) -> bool:
+        """Return whether ``path`` existed below ``root`` when ``start()`` ran."""
+        try:
+            rel = path.relative_to(self.root).as_posix()
+        except ValueError:
+            return False
+        return rel in self._preexisting
+
     def backup(self, path: Path) -> None:
         """Back up ``path`` if it existed before scaffolding and has not been backed up yet."""
         try:
@@ -241,6 +249,14 @@ class RollbackTracker:
         """Record any newly created files and directories to the in-progress marker."""
         if self._discover_created():
             self._write_marker(self._created)
+
+    def restore_backups(self) -> None:
+        """Restore all backed-up pre-existing files to their original contents."""
+        for rel, content in self._backups.items():
+            target = _safe_relative(self.root, rel)
+            if target is None:
+                continue
+            _restore_backup(target, content)
 
     def commit(self) -> None:
         """Remove the in-progress marker after scaffolding succeeds."""

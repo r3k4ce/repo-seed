@@ -38,6 +38,7 @@ class Options:
     name_from_cwd: bool = False
     dry_run: bool = False
     playwright: bool | None = None
+    skip_if_exists: bool = False
 
 
 def _help_epilog() -> str:
@@ -127,10 +128,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep partial files if scaffolding fails.",
     )
-    parser.add_argument(
+    conflict_group = parser.add_mutually_exclusive_group()
+    conflict_group.add_argument(
         "--force",
         action="store_true",
         help="Clean up leftover scaffold files and overwrite existing project paths.",
+    )
+    conflict_group.add_argument(
+        "--skip-if-exists",
+        action="store_true",
+        help="Scaffold into a non-empty directory without overwriting pre-existing files.",
     )
     parser.add_argument(
         "--defaults",
@@ -179,6 +186,7 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
         name_from_cwd=name is None,
         dry_run=bool(namespace.dry_run),
         playwright=namespace.playwright,
+        skip_if_exists=bool(namespace.skip_if_exists),
     )
 
 
@@ -198,6 +206,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.playwright is not None,
             namespace.keep_on_error,
             namespace.force,
+            namespace.skip_if_exists,
             namespace.dry_run,
         )
     )

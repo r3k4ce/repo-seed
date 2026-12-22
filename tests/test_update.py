@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import reposeed.check
+import reposeed.create
 import reposeed.update
 from reposeed.cli import Options, main
 from reposeed.create import create

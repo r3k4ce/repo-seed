@@ -185,7 +185,7 @@ def _context(
     return context
 
 
-def _check_existing_dir(root: Path, *, force: bool) -> None:
+def _check_existing_dir(root: Path, *, force: bool, skip_if_exists: bool = False) -> None:
     if not root.is_dir():
         raise SetupError(f"Target path exists and is not a directory: {root}")
     if force:
@@ -195,6 +195,8 @@ def _check_existing_dir(root: Path, *, force: bool) -> None:
             f"{MARKER_NAME} exists from an incomplete run. "
             "Run reposeed --force to clean up and retry."
         )
+    if skip_if_exists:
+        return
     entries = sorted(entry.name for entry in root.iterdir())
     if entries:
         sample = ", ".join(entries[:_MAX_SAMPLE_ENTRIES])
@@ -207,7 +209,9 @@ def _check_existing_dir(root: Path, *, force: bool) -> None:
         )
 
 
-def _check_folder(root: Path, home: Path, *, force: bool = False) -> None:
+def _check_folder(
+    root: Path, home: Path, *, force: bool = False, skip_if_exists: bool = False
+) -> None:
     resolved_home = home.resolve()
     if root.resolve() == resolved_home:
         raise SetupError(
@@ -215,7 +219,7 @@ def _check_folder(root: Path, home: Path, *, force: bool = False) -> None:
             "Create and enter a project directory first."
         )
     if root.exists() or root.is_symlink():
-        _check_existing_dir(root, force=force)
+        _check_existing_dir(root, force=force, skip_if_exists=skip_if_exists)
         return
     for parent in root.parents:
         if parent.exists() or parent.is_symlink():
@@ -264,7 +268,7 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
             "--playwright/--no-playwright only applies to profiles with a frontend (web, game)."
         )
     root = _resolve_root(options, cwd)
-    _check_folder(root, home, force=options.force)
+    _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
     project, used_default_name = _resolve_project_name(options)
     _check_names(profile, project)
 
@@ -380,6 +384,9 @@ def _write_files(
         if dest_predicate is not None and not dest_predicate(item.dest):
             continue
         path = prepared.root / item.dest
+        if options.skip_if_exists and tracker is not None and tracker.is_preexisting(path):
+            _say(f"Skipping existing file: {item.dest}")
+            continue
         if tracker is not None:
             tracker.backup(path)
         if item.mode == "append":
@@ -425,7 +432,7 @@ def _init_python(
     if profile.layout == "single":
         return
     # The repository is the root folder, so git is set up here only after uv init succeeds.
-    if not options.no_git:
+    if not options.no_git and not (root / ".git").exists():
         if runner.which("git") is None:
             _warn("git was not found on PATH. Skipping git init.")
         else:
@@ -483,7 +490,12 @@ def _plan_commands(
     commands: list[_PlannedCommand] = []
     has_git = runner.which("git") is not None
     commands.append(_PlannedCommand(tuple(_init_python_command(profile, options, project)), "."))
-    if profile.layout == "split" and not options.no_git and has_git:
+    if (
+        profile.layout == "split"
+        and not options.no_git
+        and has_git
+        and not (root / ".git").exists()
+    ):
         commands.append(_PlannedCommand(("git", "init"), "."))
 
     python_cwd = "." if profile.layout == "single" else BACKEND
@@ -524,7 +536,10 @@ def _dry_run(prepared: _Preflight, options: "Options", runner: Runner) -> None:
     _say(f"Names: {names}")
     _say(f"\nPlanned files ({len(planned_files)}):")
     for item in planned_files:
-        _say(f"  [{item.mode}] {item.dest}")
+        dest_path = prepared.root / item.dest
+        is_existing = dest_path.exists() or dest_path.is_symlink()
+        mode = "skip" if options.skip_if_exists and is_existing else item.mode
+        _say(f"  [{mode}] {item.dest}")
     _say(f"\nSkipped commands ({len(planned_commands)}):")
     for cmd in planned_commands:
         _say(f"  [{cmd.cwd}] {' '.join(cmd.command)}")
@@ -807,6 +822,8 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
             tracker.start()
             _backup_known_files(prepared.profile, options, prepared.context, root, tracker)
         _init_python(prepared.profile, options, prepared.context["PROJECT_NAME"], runner, root)
+        if options.skip_if_exists and tracker is not None:
+            tracker.restore_backups()
         _sync_tracker(tracker)
         _scaffold_files_and_deps(prepared, options, runner, tracker)
         _install_hooks(prepared.profile, options, runner, root)
