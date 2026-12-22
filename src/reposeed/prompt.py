@@ -1,16 +1,16 @@
 """Interactive terminal setup wizard using only the Python standard library."""
 
-import re
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from reposeed.config import PYTHON_VERSION_RE
 from reposeed.profiles import PROFILES, uses_playwright
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
 
-_PYTHON_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
+_PYTHON_VERSION_RE = PYTHON_VERSION_RE
 
 
 def _prompt_text(label: str, default: str) -> str:

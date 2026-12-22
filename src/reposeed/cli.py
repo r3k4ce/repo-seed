@@ -2,12 +2,20 @@
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from reposeed import __version__
+from reposeed.config import (
+    DEFAULT_PROFILE,
+    DEFAULT_PYTHON,
+    DEFAULT_TYPE_MODE,
+    TYPE_MODES,
+    ConfigError,
+    resolve_defaults,
+)
 from reposeed.profiles import PROFILES
 from reposeed.prompt import prompt_options
 from reposeed.render import TemplateError
@@ -16,11 +24,6 @@ from reposeed.versions import VersionsError
 
 if TYPE_CHECKING:
     from reposeed.create import ScaffoldError
-
-TYPE_MODES = ("off", "basic", "standard", "strict")
-DEFAULT_PYTHON = "3.12"
-DEFAULT_TYPE_MODE = "strict"
-DEFAULT_PROFILE = "base"
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,51 @@ def _help_epilog() -> str:
         )
     )
     return f"profiles:\n{profiles}\n\nexamples:\n{examples}"
+
+
+def _add_toggle_flags(parser: argparse.ArgumentParser) -> None:
+    toggles = (
+        (
+            "no_git",
+            "--no-git",
+            "Skip git initialization.",
+            "--git",
+            "Initialize a git repository (overrides config/env).",
+        ),
+        (
+            "no_install_hooks",
+            "--no-install-hooks",
+            "Skip pre-commit and pre-push hook installation.",
+            "--install-hooks",
+            "Install pre-commit and pre-push hooks (overrides config/env).",
+        ),
+        (
+            "no_github_actions",
+            "--no-github-actions",
+            "Skip GitHub Actions workflow generation.",
+            "--github-actions",
+            "Generate GitHub Actions workflow (overrides config/env).",
+        ),
+    )
+    for dest, neg_flag, neg_help, pos_flag, pos_help in toggles:
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(neg_flag, dest=dest, action="store_true", default=None, help=neg_help)
+        group.add_argument(pos_flag, dest=dest, action="store_false", default=None, help=pos_help)
+
+
+def _add_config_flags(parser: argparse.ArgumentParser) -> None:
+    config_group = parser.add_mutually_exclusive_group()
+    config_group.add_argument(
+        "--config",
+        metavar="PATH",
+        default=None,
+        help="Load default options from a JSON config file instead of the user config file.",
+    )
+    config_group.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore the default user config file.",
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -97,17 +145,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Scaffold profile (see profiles below). Defaults to base.",
     )
-    parser.add_argument("--no-git", action="store_true", help="Skip git initialization.")
-    parser.add_argument(
-        "--no-install-hooks",
-        action="store_true",
-        help="Skip pre-commit and pre-push hook installation.",
-    )
-    parser.add_argument(
-        "--no-github-actions",
-        action="store_true",
-        help="Skip GitHub Actions workflow generation.",
-    )
+    _add_toggle_flags(parser)
     playwright_group = parser.add_mutually_exclusive_group()
     playwright_group.add_argument(
         "--playwright",
@@ -123,6 +161,7 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Skip Playwright E2E tests (web/game profiles).",
     )
+    _add_config_flags(parser)
     parser.add_argument(
         "--keep-on-error",
         action="store_true",
@@ -158,7 +197,29 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options:
+def _resolve_option(cli_value: str | None, config_value: str | None, fallback: str) -> str:
+    if cli_value is not None:
+        return cli_value
+    if config_value is not None:
+        return config_value
+    return fallback
+
+
+def _resolve_bool_option(cli_value: bool | None, config_value: bool | None) -> bool:
+    if cli_value is not None:
+        return cli_value
+    if config_value is not None:
+        return config_value
+    return False
+
+
+def _options_from_namespace(
+    namespace: argparse.Namespace,
+    cwd: Path,
+    *,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Options:
     name: str | None = namespace.name
     raw_target: str | None = namespace.target
     target = Path(raw_target) if raw_target is not None else None
@@ -169,17 +230,31 @@ def _options_from_namespace(namespace: argparse.Namespace, cwd: Path) -> Options
         resolved_name = resolved_target.resolve().name
     else:
         resolved_name = cwd.name
-    python: str | None = namespace.python
-    type_mode: str | None = namespace.type_mode
-    profile: str | None = namespace.profile
+
+    raw_config: str | None = namespace.config
+    config_path: Path | None = None
+    if raw_config is not None:
+        candidate = Path(raw_config)
+        config_path = candidate if candidate.is_absolute() else cwd / candidate
+
+    defaults = resolve_defaults(
+        config_path=config_path,
+        no_config=bool(namespace.no_config),
+        env=env,
+        home=home,
+    )
     return Options(
         name=resolved_name,
-        python=python if python is not None else DEFAULT_PYTHON,
-        type_mode=type_mode if type_mode is not None else DEFAULT_TYPE_MODE,
-        profile=profile if profile is not None else DEFAULT_PROFILE,
-        no_git=bool(namespace.no_git),
-        no_install_hooks=bool(namespace.no_install_hooks),
-        no_github_actions=bool(namespace.no_github_actions),
+        python=_resolve_option(namespace.python, defaults.python, DEFAULT_PYTHON),
+        type_mode=_resolve_option(namespace.type_mode, defaults.type_mode, DEFAULT_TYPE_MODE),
+        profile=_resolve_option(namespace.profile, defaults.profile, DEFAULT_PROFILE),
+        no_git=_resolve_bool_option(namespace.no_git, defaults.no_git),
+        no_install_hooks=_resolve_bool_option(
+            namespace.no_install_hooks, defaults.no_install_hooks
+        ),
+        no_github_actions=_resolve_bool_option(
+            namespace.no_github_actions, defaults.no_github_actions
+        ),
         target=target,
         keep_on_error=bool(namespace.keep_on_error),
         force=bool(namespace.force),
@@ -200,10 +275,12 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.python is not None,
             namespace.type_mode is not None,
             namespace.profile is not None,
-            namespace.no_git,
-            namespace.no_install_hooks,
-            namespace.no_github_actions,
+            namespace.no_git is not None,
+            namespace.no_install_hooks is not None,
+            namespace.no_github_actions is not None,
             namespace.playwright is not None,
+            namespace.config is not None,
+            namespace.no_config,
             namespace.keep_on_error,
             namespace.force,
             namespace.skip_if_exists,
@@ -218,7 +295,7 @@ def _is_interactive() -> bool:
 
 def parse_args(argv: Sequence[str] | None = None) -> Options:
     namespace = _parser().parse_args(argv)
-    return _options_from_namespace(namespace, Path.cwd())
+    return _options_from_namespace(namespace, Path.cwd(), home=Path.home())
 
 
 def _write_stderr(text: str) -> None:
@@ -435,7 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
         namespace = _parser().parse_args(raw_args)
         cwd, home = Path.cwd(), Path.home()
-        options = _options_from_namespace(namespace, cwd)
+        options = _options_from_namespace(namespace, cwd, home=home)
         if _should_prompt(namespace) and _is_interactive():
             prompted = prompt_options(options, TYPE_MODES)
             if prompted is None:
@@ -444,6 +521,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             options = prompted
     except (KeyboardInterrupt, EOFError):
         return 130
+    except ConfigError as error:
+        return _fail(2, error)
     except OSError as error:
         return _fail(1, error)
 
