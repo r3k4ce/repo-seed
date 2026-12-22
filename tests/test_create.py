@@ -12,10 +12,10 @@ import pytest
 import reposeed.create
 import reposeed.rollback
 from reposeed.cli import Options, main
-from reposeed.create import ScaffoldError, create
+from reposeed.create import SCRIPT_RUNNER_TEMPLATE, ScaffoldError, create
 from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.profiles import PIN_PACKAGES, PROFILES
-from reposeed.render import TemplateError, UnsafePathError, read_template
+from reposeed.render import TemplateError, UnsafePathError, normalize_lf, read_template, render
 from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.tools import CommandError, SetupError
 from reposeed.versions import VersionsError, bundled_versions
@@ -165,8 +165,10 @@ def test_base_files(tmp_path: Path) -> None:
     readme = (project / "README.md").read_text(encoding="utf-8")
     assert readme.startswith("# demo-app\n")
     assert "Source code lives in src/demo_app/." in readme
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/base/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/base/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/base/check.py",
     )
     assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
         "scripts/base/dev.py"
@@ -580,8 +582,10 @@ def test_web_files(tmp_path: Path) -> None:
     assert "Backend source lives in backend/src/demo_app_backend/." in readme
     assert "uv --directory backend run uvicorn demo_app_backend.main:app --reload" in readme
     assert "playwright" not in readme
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/web/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/web/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/web/check.py",
     )
     assert (project / "scripts/dev.py").read_text(encoding="utf-8") == read_template(
         "scripts/web/dev.py"
@@ -724,8 +728,10 @@ def test_game_files(tmp_path: Path) -> None:
     assert "Frontend typecheck" in ci
     assert "uv run scripts/sync_api_types.py --check" in ci
     assert ci.index("npm run lint") < ci.index("npm run typecheck") < ci.index("npm run test:e2e")
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/check.py"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/check.py"),
+        {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")},
+        source="scripts/game/check.py",
     )
 
 
@@ -2200,11 +2206,16 @@ def test_web_with_playwright_installs_and_wires_e2e(tmp_path: Path) -> None:
     assert "npm run test" in ci
     assert "npm run test:e2e" in ci
 
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/check.py"
+    script_runner = normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/check.py"),
+        {"SCRIPT_RUNNER": script_runner},
+        source="scripts/game/check.py",
     )
-    assert (project / "scripts/fix.py").read_text(encoding="utf-8") == read_template(
-        "scripts/game/fix.py"
+    assert (project / "scripts/fix.py").read_text(encoding="utf-8") == render(
+        read_template("scripts/game/fix.py"),
+        {"SCRIPT_RUNNER": script_runner},
+        source="scripts/game/fix.py",
     )
 
 

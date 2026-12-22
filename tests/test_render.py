@@ -3,11 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from reposeed.create import SCRIPT_RUNNER_TEMPLATE
 from reposeed.profiles import PROFILES, playwright_context
 from reposeed.render import (
     TemplateError,
     UnsafePathError,
     append_file,
+    normalize_lf,
     read_template,
     render,
     write_file,
@@ -49,6 +51,7 @@ def _full_context() -> dict[str, str]:
         "PYTHON_VERSION": "3.12",
         "RUFF_TARGET": "py312",
         "TYPE_MODE": "strict",
+        "SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n"),
     }
     versions = bundled_versions()
     context.update({f"PIN_{key}": value for key, value in versions.items()})
@@ -66,6 +69,12 @@ def _full_context() -> dict[str, str]:
         ("web/README.md", "README_EXTRA_SETUP"),
         ("web/tsconfig.app.json", "TSCONFIG_JSX_OPTION"),
         ("web/ci.yml", "CI_FRONTEND_TEST_STEPS"),
+        ("scripts/base/check.py", "SCRIPT_RUNNER"),
+        ("scripts/base/fix.py", "SCRIPT_RUNNER"),
+        ("scripts/web/check.py", "SCRIPT_RUNNER"),
+        ("scripts/web/fix.py", "SCRIPT_RUNNER"),
+        ("scripts/game/check.py", "SCRIPT_RUNNER"),
+        ("scripts/game/fix.py", "SCRIPT_RUNNER"),
     ],
 )
 def test_render_missing_profile_slot_raises(template: str, slot_key: str) -> None:

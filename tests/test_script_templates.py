@@ -21,8 +21,9 @@ from pathlib import Path
 import pytest
 
 from reposeed.cli import parse_args
-from reposeed.create import create
+from reposeed.create import SCRIPT_RUNNER_TEMPLATE, create
 from reposeed.profiles import PROFILES as SCAFFOLD_PROFILES
+from reposeed.render import normalize_lf, read_template, render, write_file
 from tests.fakes import FakeRunner
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,9 +35,6 @@ CASES = [(profile, task) for profile in PROFILES for task in TASKS]
 CASE_IDS = [f"{profile}-{task}" for profile, task in CASES]
 SPLIT_CASES = [(profile, task) for profile in SPLIT_PROFILES for task in TASKS]
 SPLIT_CASE_IDS = [f"{profile}-{task}" for profile, task in SPLIT_CASES]
-
-HELPER_START = "# --- shared helper ---"
-HELPER_END = "# --- end shared helper ---"
 
 FAKE_TOOL = """\
 import os
@@ -98,12 +96,18 @@ def _fake_tools(case_dir: Path, tools: tuple[str, ...] = ("uv", "npm")) -> tuple
     return bin_dir, log
 
 
+def _render_script(profile: str, task: str) -> str:
+    template = f"scripts/{profile}/{task}.py"
+    context = {"SCRIPT_RUNNER": normalize_lf(read_template(SCRIPT_RUNNER_TEMPLATE)).rstrip("\n")}
+    return render(read_template(template), context, source=template)
+
+
 def _project(case_dir: Path, profile: str, task: str) -> Path:
     project = case_dir / "project"
     (project / "scripts").mkdir(parents=True)
     (project / "backend").mkdir()
     (project / "frontend").mkdir()
-    shutil.copyfile(TEMPLATES / profile / f"{task}.py", project / "scripts" / f"{task}.py")
+    write_file(project / "scripts" / f"{task}.py", _render_script(profile, task))
     return project
 
 
@@ -307,6 +311,7 @@ def test_every_profile_uses_a_tested_template() -> None:
 @pytest.mark.parametrize(
     "rel_path",
     [
+        SCRIPT_RUNNER_TEMPLATE,
         *(f"scripts/{profile}/{task}.py" for profile, task in CASES),
         "scripts/base/dev.py",
         "scripts/web/dev.py",
@@ -325,17 +330,31 @@ def test_template_checks_out_with_lf(rel_path: str) -> None:
     assert completed.stdout.strip() == f"{path}: eol: lf"
 
 
-def _shared_helper(path: Path) -> list[str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    assert HELPER_START in lines, f"No shared helper block in {path}"
-    assert HELPER_END in lines, f"No shared helper block in {path}"
-    return lines[lines.index(HELPER_START) : lines.index(HELPER_END) + 1]
+def test_rendered_scripts_pass_ruff_and_pyright(tmp_path: Path) -> None:
+    ruff = shutil.which("ruff")
+    pyright = shutil.which("pyright")
+    assert ruff is not None, "ruff is not on PATH"
+    assert pyright is not None, "pyright is not on PATH"
 
-
-def test_shared_helper_identical() -> None:
-    reference = _shared_helper(TEMPLATES / "base" / "check.py")
+    rendered_dir = tmp_path / "rendered"
     for profile, task in CASES:
-        assert _shared_helper(TEMPLATES / profile / f"{task}.py") == reference, (profile, task)
+        write_file(rendered_dir / profile / f"{task}.py", _render_script(profile, task))
+
+    (rendered_dir / "pyrightconfig.json").write_text(
+        json.dumps({"include": ["."], "typeCheckingMode": "strict", "pythonVersion": "3.10"}),
+        encoding="utf-8",
+    )
+
+    ruff_config = str(ROOT / "pyproject.toml")
+    for command in (
+        [ruff, "format", "--check", "--config", ruff_config, str(rendered_dir)],
+        [ruff, "check", "--config", ruff_config, str(rendered_dir)],
+        [pyright, "--project", str(rendered_dir)],
+    ):
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert completed.returncode == 0, (
+            f"{command} failed:\n{completed.stdout}\n{completed.stderr}"
+        )
 
 
 @pytest.mark.parametrize(("profile", "task"), CASES, ids=CASE_IDS)
