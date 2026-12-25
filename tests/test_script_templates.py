@@ -44,8 +44,34 @@ from pathlib import Path
 
 line = " ".join([{tool!r}, *sys.argv[1:]])
 venv = os.environ.get("VIRTUAL_ENV", "unset")
-with open({log!r}, "a", encoding="utf-8") as log:
-    log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
+with open({lock!r}, "r+b") as lock_file:
+    if sys.platform == "win32":
+        import msvcrt
+
+        while True:
+            lock_file.seek(0)
+            try:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.005)
+        try:
+            with open({log!r}, "a", encoding="utf-8") as log:
+                log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
+                log.flush()
+        finally:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            with open({log!r}, "a", encoding="utf-8") as log:
+                log.write(f"{{line}} | cwd={{Path.cwd().name}} | venv={{venv}}\\n")
+                log.flush()
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 pid_dir = os.environ.get("FAKE_PID_DIR", "")
 if pid_dir:
     (Path(pid_dir) / f"{tool}.pid").write_text(str(os.getpid()), encoding="utf-8")
@@ -79,11 +105,13 @@ def _fake_tools(case_dir: Path, tools: tuple[str, ...] = ("uv", "npm")) -> tuple
     bin_dir = case_dir / "bin"
     source_dir = case_dir / "fakes"  # Kept off PATH so a .PY in PATHEXT cannot match.
     log = case_dir / "calls.log"
+    lock = case_dir / "calls.lock"
     bin_dir.mkdir(parents=True)
     source_dir.mkdir()
     log.write_text("", encoding="utf-8")
+    lock.write_bytes(b"0")
     for tool in tools:
-        body = FAKE_TOOL.format(tool=tool, log=str(log))
+        body = FAKE_TOOL.format(tool=tool, log=str(log), lock=str(lock))
         if sys.platform == "win32":
             source = source_dir / f"{tool}.py"
             source.write_text(body, encoding="utf-8")
@@ -1146,3 +1174,34 @@ def test_sync_api_types_errors_when_backend_package_missing(tmp_path: Path) -> N
 
     assert completed.returncode != 0
     assert "backend package" in completed.stderr.lower()
+
+
+def test_fake_tools_log_is_safe_under_concurrent_writes(tmp_path: Path) -> None:
+    bin_dir, log = _fake_tools(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    env = _dev_env(bin_dir)
+    procs: list[subprocess.Popen[str]] = []
+    expected: list[str] = []
+    for idx in range(8):
+        for tool in ("uv", "npm"):
+            exe = shutil.which(tool, path=str(bin_dir))
+            assert exe is not None
+            arg = f"call-{tool}-{idx}"
+            expected.append(f"{tool} {arg} | cwd=work | venv=/caller/venv")
+            procs.append(
+                subprocess.Popen(
+                    [exe, arg],
+                    cwd=work,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+    for proc in procs:
+        _, stderr = proc.communicate(timeout=10)
+        assert proc.returncode == 0, stderr
+    calls = _calls(log)
+    assert len(calls) == 16
+    assert sorted(calls) == sorted(expected)
