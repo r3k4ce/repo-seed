@@ -56,10 +56,11 @@ checks, instead of debugging someone else's release on day one.
    The bootstrap install uses `--legacy-peer-deps`, which does not install
    peers automatically, so any required peer (today `@testing-library/dom`
    for `@testing-library/react`) must be pinned in `versions.env` itself.
-2. If you changed `PY_RUFF`, `PY_PYTEST` or `PY_PYRIGHT`, set the same
-   version in the `dev` group of RepoSeed's own `pyproject.toml` and run
-   `uv lock`. RepoSeed checks itself with these tools, and
-   `tests/test_package.py` fails while the two disagree.
+2. If you changed any of the dev tool pins (`PY_RUFF`, `PY_PYTEST`,
+   `PY_PYTEST_COV`, `PY_PYRIGHT`, `PY_PRE_COMMIT`, `PY_DETECT_SECRETS`, or
+   `PY_VULTURE`), set the same version in the `dev` group of RepoSeed's own
+   `pyproject.toml` and run `uv lock`. RepoSeed checks itself with these tools,
+   and `tests/test_package.py` fails while the two disagree.
 3. Regenerate the test snapshots, which record the pinned versions written
    into every profile, and review the change. Only the versions you bumped
    may differ:
@@ -72,17 +73,18 @@ checks, instead of debugging someone else's release on day one.
 4. Run the tests (the same commands on Linux and Windows):
 
    ```bash
-   uv run pytest
+   uv run scripts/check.py
    REPOSEED_E2E_GAME=1 uv run pytest -m e2e
+   REPOSEED_E2E_DOCKER=1 uv run pytest -m e2e -k docker_container_smoke  # Linux
    ```
 
 5. Commit `src/reposeed/versions.env` together with the regenerated
    `tests/snapshots/` (and `pyproject.toml` and `uv.lock` from step 2), with
    a short note in `CHANGELOG.md`.
 
-Bumping the minimum tool versions (`UV_MIN`, `NODE_MIN`) follows the same
-steps. Raise `NODE_MIN` whenever a pinned npm package's `engines.node`
-requires it.
+Bumping the minimum tool versions (`UV_MIN`, `NODE_MIN`) or Docker base image
+tags (`DOCKER_UV`, `DOCKER_NODE`) follows the same steps. Raise `NODE_MIN`
+whenever a pinned npm package's `engines.node` requires it.
 
 ## Upgrading inside a generated project
 

@@ -27,7 +27,7 @@ Operational guide for AI coding agents working in `repo-seed`.
 
 - Add dev tools with `uv add --dev <pkg>==<exact-version>`, matching `src/reposeed/versions.env` and `tests/test_package.py`.
 - Never hand-edit `uv.lock`; regenerate snapshots only via `--update-snapshots` and review the diff.
-- Keep `src/reposeed/templates/scripts/` standalone Python 3.10+ with zero placeholders (except `dev.py` package names) and identical `# --- shared helper ---` blocks across `{base,web,game}/{check,fix}.py`.
+- Keep `src/reposeed/templates/scripts/` standalone Python 3.10+ with shared runner logic in `src/reposeed/templates/scripts/_runner.py` (injected via `__SCRIPT_RUNNER__` into `{base,web,game}/{check,fix}.py`) and no other placeholders except `dev.py` package names.
 
 ## Guardrails
 

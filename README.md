@@ -106,7 +106,7 @@ output of `uv` and `pre-commit` is shortened to `...`.
 ```console
 $ mkdir -p ~/Code/demo-app
 $ cd ~/Code/demo-app
-$ reposeed
+$ reposeed --defaults
 Creating Python project: demo-app (demo_app, Python 3.12, pyright strict, profile base)
 Initialized project `demo-app`
 Adding dev tooling...
@@ -155,14 +155,16 @@ The new project, without `.git/` and `.venv/`:
 ```console
 $ uv run scripts/check.py
 > uv run ruff format --check .
-5 files already formatted
+7 files already formatted
 > uv run ruff check .
 All checks passed!
 > uv run pyright
 0 errors, 0 warnings, 0 informations
+> check-suppressions src
 > uv run pytest
 ...
-============================== 1 passed in 0.04s ===============================
+============================== 2 passed in 0.04s ===============================
+> uv run vulture
 ```
 
 ## Usage
