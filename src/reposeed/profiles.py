@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, Protocol
 
 from reposeed.naming import parse_docker_python_tag
 
@@ -318,12 +318,25 @@ def uses_docker(profile: Profile, docker: bool | None) -> bool:
     return docker
 
 
-def include_file(
+class FileFilterOptions(Protocol):
+    """Minimal options interface needed to filter a profile's active files."""
+
+    @property
+    def no_github_actions(self) -> bool: ...
+
+    @property
+    def playwright(self) -> bool | None: ...
+
+    @property
+    def docker(self) -> bool | None: ...
+
+
+def _include_file(
     spec: FileSpec,
     *,
     no_github_actions: bool,
     playwright: bool,
-    docker: bool = False,
+    docker: bool,
 ) -> bool:
     """Return whether ``spec`` should be generated for the resolved options."""
     if spec.when == "github_actions":
@@ -335,6 +348,22 @@ def include_file(
     if spec.when == "docker":
         return docker
     return True
+
+
+def active_files(profile: Profile, options: FileFilterOptions) -> tuple[FileSpec, ...]:
+    """Return the ``FileSpec`` entries in ``profile`` active for ``options``."""
+    playwright_enabled = uses_playwright(profile, options.playwright)
+    docker_enabled = uses_docker(profile, options.docker)
+    return tuple(
+        spec
+        for spec in profile.files
+        if _include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright_enabled,
+            docker=docker_enabled,
+        )
+    )
 
 
 def _ci_frontend_test_steps(profile: Profile, *, playwright: bool) -> str:
