@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from reposeed.render import write_file
+
 MARKER_NAME = ".reposeed-incomplete"
 
 
@@ -243,7 +245,7 @@ class RollbackTracker:
 
     def _write_marker(self, created: Sequence[str]) -> None:
         payload = json.dumps({"created": list(created)}, indent=2) + "\n"
-        self.marker.write_text(payload, encoding="utf-8", newline="\n")
+        write_file(self.marker, payload, root=self.root)
 
     def sync(self) -> None:
         """Record any newly created files and directories to the in-progress marker."""

@@ -54,7 +54,7 @@ def normalize_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _validate_target_path(path: Path, root: Path | None) -> None:
+def validate_target_path(path: Path, root: Path | None) -> None:
     """Reject symlinks along ``path`` and ensure ``path`` stays inside ``root``."""
     if root is None:
         if path.is_symlink():
@@ -87,7 +87,8 @@ def _open_nofollow(path: Path, flags: int, mode: int = 0o666) -> int:
         raise
 
 
-def _read_bytes_nofollow(path: Path) -> bytes:
+def read_bytes_nofollow(path: Path) -> bytes:
+    """Read ``path`` without following a final symlink component."""
     fd = _open_nofollow(path, os.O_RDONLY)
     try:
         stream = os.fdopen(fd, "rb")
@@ -111,7 +112,7 @@ def _write_bytes_nofollow(path: Path, data: bytes) -> None:
 
 
 def _store(path: Path, text: str, *, root: Path | None = None) -> None:
-    _validate_target_path(path, root)
+    validate_target_path(path, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_bytes_nofollow(path, (text.rstrip("\n") + "\n").encode("utf-8"))
 
@@ -126,13 +127,13 @@ def append_file(path: Path, text: str, *, root: Path | None = None) -> None:
 
     This matches what the old Bash scaffolder's ``add_text_file`` wrote.
     """
-    _validate_target_path(path, root)
+    validate_target_path(path, root)
     addition = normalize_lf(text).lstrip("\n")
     if not path.is_file():
         write_file(path, addition, root=root)
         return
     # Bash `$(<file)` drops every trailing newline of the existing content.
-    existing = normalize_lf(_read_bytes_nofollow(path).decode("utf-8")).rstrip("\n")
+    existing = normalize_lf(read_bytes_nofollow(path).decode("utf-8")).rstrip("\n")
     if not existing.strip(_SPACE):
         _store(path, addition, root=root)
         return

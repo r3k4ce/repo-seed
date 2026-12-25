@@ -5,6 +5,7 @@ import pytest
 
 from reposeed.cli import Options
 from reposeed.create import create
+from reposeed.render import UnsafePathError
 from reposeed.rollback import (
     MARKER_NAME,
     RollbackTracker,
@@ -12,6 +13,7 @@ from reposeed.rollback import (
     _safe_relative,
     cleanup_incomplete,
 )
+from reposeed.tools import SetupError
 from tests.fakes import FakeRunner
 
 
@@ -249,3 +251,86 @@ def test_create_force_preserves_outside_file_on_symlink_marker_entry(tmp_path: P
 
     assert sentinel.read_text(encoding="utf-8") == "do not delete\n"
     assert not (target / "legit.txt").exists()
+
+
+def test_create_skip_if_exists_rejects_dangling_marker_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_canary = outside / "marker-canary.json"
+
+    _symlink_or_skip(target / MARKER_NAME, outside_canary)
+
+    options = Options(
+        name="demo",
+        python="3.12",
+        type_mode="strict",
+        profile="base",
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+        target=target,
+        skip_if_exists=True,
+        name_from_cwd=False,
+        dry_run=False,
+    )
+    runner = FakeRunner(target)
+    with pytest.raises(SetupError, match=MARKER_NAME):
+        create(options, runner, cwd=tmp_path, home=tmp_path / "home")
+
+    assert runner.calls == []
+    assert not outside_canary.exists()
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_rollback_tracker_write_marker_rejects_symlinks(tmp_path: Path, dangling: bool) -> None:
+    root = tmp_path / "target"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_target = outside / "marker.json"
+    if not dangling:
+        outside_target.write_text('{"canary": true}\n', encoding="utf-8")
+
+    _symlink_or_skip(root / MARKER_NAME, outside_target)
+
+    tracker = RollbackTracker(root)
+    with pytest.raises(UnsafePathError):
+        tracker.start()
+    with pytest.raises(UnsafePathError):
+        tracker._write_marker(["a.txt"])
+
+    if dangling:
+        assert not outside_target.exists()
+    else:
+        assert outside_target.read_text(encoding="utf-8") == '{"canary": true}\n'
+
+
+def test_rollback_tracker_rollback_suppresses_marker_symlink_without_outside_write(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "target"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_marker = outside / "marker.json"
+    outside_backup = outside / "backup.txt"
+    outside_backup.write_text("original outside\n", encoding="utf-8")
+
+    backed = root / "keep.txt"
+    backed.write_text("inside\n", encoding="utf-8")
+
+    tracker = RollbackTracker(root)
+    tracker.start()
+    tracker.backup(backed)
+
+    # Cause rollback to fail on backup restore and attempt to rewrite a now-symlinked marker.
+    backed.unlink()
+    _symlink_or_skip(backed, outside_backup)
+    (root / MARKER_NAME).unlink()
+    _symlink_or_skip(root / MARKER_NAME, outside_marker)
+
+    assert tracker.rollback() is False
+    assert outside_backup.read_text(encoding="utf-8") == "original outside\n"
+    assert not outside_marker.exists()
