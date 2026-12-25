@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from reposeed.create import SCRIPT_RUNNER_TEMPLATE
-from reposeed.profiles import PROFILES, playwright_context
+from reposeed.profiles import PROFILES, docker_context, playwright_context
 from reposeed.render import (
     TemplateError,
     UnsafePathError,
@@ -60,6 +60,7 @@ def _full_context() -> dict[str, str]:
     for profile in PROFILES.values():
         context.update(profile.template_context)
     context.update(playwright_context(PROFILES["web"], enabled=True, versions=versions))
+    context.update(docker_context(PROFILES["web"], enabled=True, python="3.12", project="demo-app"))
     return context
 
 

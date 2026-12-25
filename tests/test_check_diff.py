@@ -77,6 +77,59 @@ def test_check_playwright_clean_and_pin_scoping(
         assert out == "No drift detected.\n"
 
 
+@pytest.mark.parametrize(
+    ("profile", "docker", "detects_uv", "detects_node"),
+    [
+        ("base", False, False, False),
+        ("base", True, True, False),
+        ("web", False, False, False),
+        ("web", True, True, True),
+        ("game", False, False, False),
+        ("game", True, True, True),
+    ],
+)
+def test_check_docker_clean_and_pin_scoping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    docker: bool,
+    detects_uv: bool,
+    detects_node: bool,
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile, docker=docker))
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    updated = dict(bundled_versions())
+    updated["DOCKER_UV"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    assert main(["check", str(project)]) == (1 if detects_uv else 0)
+    out = capsys.readouterr().out
+    if detects_uv:
+        assert "DOCKER_UV" in out
+    else:
+        assert out == "No drift detected.\n"
+
+    updated_node = dict(bundled_versions())
+    updated_node["DOCKER_NODE"] = "99"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_node)
+    assert main(["check", str(project)]) == (1 if detects_node else 0)
+    out = capsys.readouterr().out
+    if detects_node:
+        assert "DOCKER_NODE" in out
+    else:
+        assert out == "No drift detected.\n"
+
+    if docker:
+        monkeypatch.setattr(reposeed.check, "bundled_versions", bundled_versions)
+        (project / "Dockerfile").write_text("# modified\n", encoding="utf-8")
+        assert main(["check", str(project)]) == 1
+        assert "Dockerfile (modified)" in capsys.readouterr().out
+
+
 def test_check_clean_with_custom_options_and_cwd_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

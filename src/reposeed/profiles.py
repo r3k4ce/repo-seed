@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from reposeed.naming import parse_docker_python_tag
+
 PIN_PACKAGES: dict[str, str] = {
     "PY_FASTAPI": "fastapi",
     "PY_UVICORN": "uvicorn",
@@ -28,7 +30,7 @@ class FileSpec:
     template: str
     dest: str
     mode: Literal["write", "append"] = "write"
-    when: Literal["always", "github_actions", "playwright", "no_playwright"] = "always"
+    when: Literal["always", "github_actions", "playwright", "no_playwright", "docker"] = "always"
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class Profile:
     hooks: Literal["per_tool", "pre_push"]
     needs_node: bool
     next_steps: tuple[str, ...]
+    supports_docker: bool = True
     fresh_paths: tuple[str, ...] = ()
     template_context: tuple[tuple[str, str], ...] = ()
 
@@ -115,6 +118,8 @@ BASE = Profile(
         FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
         FileSpec("base/AGENTS.md", "AGENTS.md"),
         FileSpec("base/README.md", "README.md"),
+        FileSpec("base/Dockerfile", "Dockerfile", when="docker"),
+        FileSpec("base/dockerignore", ".dockerignore", when="docker"),
     ),
     npm_install=False,
     playwright=False,
@@ -163,6 +168,7 @@ DESKTOP = replace(
         "uv run scripts/check.py",
         "uv run python -m __PACKAGE_NAME__",
     ),
+    supports_docker=False,
 )
 
 SPLIT_FRESH_PATHS = ("backend", "frontend", "package.json", "pyproject.toml")
@@ -187,6 +193,8 @@ SPLIT_SHARED_FILES = (
     FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts", when="playwright"),
     ENV_EXAMPLE,
     FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
+    FileSpec("web/Dockerfile", "Dockerfile", when="docker"),
+    FileSpec("web/dockerignore", ".dockerignore", when="docker"),
     FileSpec("common/CHANGELOG.md", "CHANGELOG.md"),
 )
 
@@ -303,7 +311,20 @@ def uses_playwright(profile: Profile, playwright: bool | None) -> bool:
     return profile.playwright if playwright is None else playwright
 
 
-def include_file(spec: FileSpec, *, no_github_actions: bool, playwright: bool) -> bool:
+def uses_docker(profile: Profile, docker: bool | None) -> bool:
+    """Return whether Docker support is enabled for ``profile``."""
+    if not profile.supports_docker or docker is None:
+        return False
+    return docker
+
+
+def include_file(
+    spec: FileSpec,
+    *,
+    no_github_actions: bool,
+    playwright: bool,
+    docker: bool = False,
+) -> bool:
     """Return whether ``spec`` should be generated for the resolved options."""
     if spec.when == "github_actions":
         return not no_github_actions
@@ -311,6 +332,8 @@ def include_file(spec: FileSpec, *, no_github_actions: bool, playwright: bool) -
         return playwright
     if spec.when == "no_playwright":
         return not playwright
+    if spec.when == "docker":
+        return docker
     return True
 
 
@@ -394,3 +417,122 @@ def playwright_context(
         "ESLINT_PLAYWRIGHT_OVERRIDES": _eslint_playwright_overrides(profile),
         "GITIGNORE_PLAYWRIGHT": "\nplaywright-report/\ntest-results/",
     }
+
+
+_CI_DOCKER_JOB = (
+    "\n\n"
+    "  docker:\n"
+    "    runs-on: ubuntu-latest\n"
+    "\n"
+    "    steps:\n"
+    "      - uses: actions/checkout@v6\n"
+    "\n"
+    "      - name: Build Docker image\n"
+    "        run: docker build ."
+)
+
+_BACKEND_STATIC_SERVING = (
+    "\n\n\n"
+    "def resolve_static_file(static_root: Path, full_path: str) -> Path:\n"
+    '    """Resolve a static asset path safely, falling back to ``index.html``."""\n'
+    '    if full_path == "api" or full_path.startswith("api/"):\n'
+    '        raise HTTPException(status_code=404, detail="Not found")\n'
+    "    root = static_root.resolve()\n"
+    "    if full_path:\n"
+    "        candidate = (root / full_path).resolve()\n"
+    "        if candidate.is_relative_to(root) and candidate.is_file():\n"
+    "            return candidate\n"
+    '    index = root / "index.html"\n'
+    "    if index.is_file():\n"
+    "        return index\n"
+    '    raise HTTPException(status_code=404, detail="Not found")\n'
+    "\n"
+    "\n"
+    "if settings.static_dir:\n"
+    "    _STATIC_ROOT = Path(settings.static_dir).resolve()\n"
+    "\n"
+    '    @app.get("/{full_path:path}", include_in_schema=False)\n'
+    "    def serve_frontend(full_path: str) -> FileResponse:\n"
+    "        return FileResponse(resolve_static_file(_STATIC_ROOT, full_path))"
+)
+
+_TEST_STATIC_IMPORTS = (
+    "from pathlib import Path\n\nimport pytest\nfrom fastapi import HTTPException\n\n"
+)
+
+_TEST_STATIC_SERVING = (
+    "\n\n\n"
+    "def test_resolve_static_file_serves_assets_and_spa_fallback(tmp_path: Path) -> None:\n"
+    '    static_root = tmp_path / "static"\n'
+    '    assets = static_root / "assets"\n'
+    "    assets.mkdir(parents=True)\n"
+    '    index = static_root / "index.html"\n'
+    '    index.write_text("<html></html>", encoding="utf-8")\n'
+    '    bundle = assets / "app.js"\n'
+    '    bundle.write_text("console.log(1);", encoding="utf-8")\n'
+    '    (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")\n'
+    "\n"
+    '    assert resolve_static_file(static_root, "") == index\n'
+    '    assert resolve_static_file(static_root, "assets/app.js") == bundle\n'
+    '    assert resolve_static_file(static_root, "some/client/route") == index\n'
+    '    assert resolve_static_file(static_root, "../secret.txt") == index\n'
+    "\n"
+    "\n"
+    "def test_resolve_static_file_rejects_unknown_api_and_missing_index(tmp_path: Path) -> None:\n"
+    "    with pytest.raises(HTTPException) as api_root:\n"
+    '        resolve_static_file(tmp_path, "api")\n'
+    "    assert api_root.value.status_code == 404\n"
+    "\n"
+    "    with pytest.raises(HTTPException) as api_child:\n"
+    '        resolve_static_file(tmp_path, "api/missing")\n'
+    "    assert api_child.value.status_code == 404\n"
+    "\n"
+    "    with pytest.raises(HTTPException) as missing_index:\n"
+    '        resolve_static_file(tmp_path, "")\n'
+    "    assert missing_index.value.status_code == 404"
+)
+
+
+def docker_context(profile: Profile, *, enabled: bool, python: str, project: str) -> dict[str, str]:
+    """Return template placeholder values controlled by the Docker toggle."""
+    context: dict[str, str] = {
+        "DOCKER_PYTHON_TAG": parse_docker_python_tag(python),
+        "CI_DOCKER_JOB": _CI_DOCKER_JOB if enabled else "",
+        "README_DOCKER": "",
+    }
+    if enabled:
+        run_args = "-p 8000:8000 " if profile.needs_node else ""
+        context["README_DOCKER"] = (
+            f"\n\n## Docker\n\n    docker build -t {project} .\n"
+            f"    docker run --rm {run_args}{project}"
+        )
+    if not profile.needs_node:
+        return context
+    if not enabled:
+        context.update(
+            {
+                "CONFIG_STATIC_DIR": "",
+                "BACKEND_STATIC_STDLIB_IMPORTS": "",
+                "BACKEND_STATIC_FASTAPI_IMPORTS": "",
+                "BACKEND_STATIC_RESPONSE_IMPORT": "",
+                "BACKEND_STATIC_SERVING": "",
+                "TEST_STATIC_IMPORTS": "",
+                "TEST_STATIC_MAIN_IMPORT": "",
+                "TEST_STATIC_SERVING": "",
+            }
+        )
+        return context
+    main_import = ", resolve_static_file" if profile.name == "web" else "\n    resolve_static_file,"
+    context.update(
+        {
+            "CONFIG_STATIC_DIR": "\n    static_dir: str | None = None",
+            "BACKEND_STATIC_STDLIB_IMPORTS": "from pathlib import Path\n\n",
+            "BACKEND_STATIC_FASTAPI_IMPORTS": ", HTTPException",
+            "BACKEND_STATIC_RESPONSE_IMPORT": "from fastapi.responses import FileResponse\n",
+            "BACKEND_STATIC_SERVING": _BACKEND_STATIC_SERVING,
+            "TEST_STATIC_IMPORTS": _TEST_STATIC_IMPORTS,
+            "TEST_STATIC_MAIN_IMPORT": main_import,
+            "TEST_STATIC_SERVING": _TEST_STATIC_SERVING,
+        }
+    )
+    return context

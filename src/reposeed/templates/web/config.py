@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "__PROJECT_NAME__"
-    debug: bool = False
+    debug: bool = False__CONFIG_STATIC_DIR__
 
 
 settings = Settings()

@@ -25,8 +25,10 @@ from reposeed.profiles import (
     PROFILES,
     Profile,
     UvAdd,
+    docker_context,
     include_file,
     playwright_context,
+    uses_docker,
     uses_playwright,
 )
 from reposeed.render import (
@@ -195,6 +197,14 @@ def _context(
             versions=versions,
         )
     )
+    context.update(
+        docker_context(
+            profile,
+            enabled=uses_docker(profile, options.docker),
+            python=options.python,
+            project=project,
+        )
+    )
     return context
 
 
@@ -280,6 +290,8 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
         raise SetupError(
             "--playwright/--no-playwright only applies to profiles with a frontend (web, game)."
         )
+    if options.docker is not None and not profile.supports_docker:
+        raise SetupError("--docker/--no-docker is not supported for the desktop profile.")
     root = _resolve_root(options, cwd)
     _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
     project, used_default_name = _resolve_project_name(options)
@@ -373,11 +385,13 @@ def _plan_files(
 ) -> list[_PlannedFile]:
     planned: list[_PlannedFile] = []
     playwright_enabled = uses_playwright(profile, options.playwright)
+    docker_enabled = uses_docker(profile, options.docker)
     for spec in profile.files:
         if not include_file(
             spec,
             no_github_actions=options.no_github_actions,
             playwright=playwright_enabled,
+            docker=docker_enabled,
         ):
             continue
         text = render(read_template(spec.template), context, source=spec.template)
@@ -731,11 +745,13 @@ def _backup_known_files(
     for name in (".gitignore", "README.md", ".python-version"):
         tracker.backup(root / name)
     playwright_enabled = uses_playwright(profile, options.playwright)
+    docker_enabled = uses_docker(profile, options.docker)
     for spec in profile.files:
         if not include_file(
             spec,
             no_github_actions=options.no_github_actions,
             playwright=playwright_enabled,
+            docker=docker_enabled,
         ):
             continue
         tracker.backup(root / render(spec.dest, context, source=spec.dest))

@@ -198,6 +198,7 @@ reposeed --no-input                   # non-interactive alias for --defaults
 reposeed my-app --profile desktop
 reposeed --name custom-name --profile web
 reposeed my-game --profile game --python 3.13 --type-mode standard
+reposeed my-web --profile web --docker
 reposeed my-app --no-git --no-install-hooks --no-github-actions
 ```
 
@@ -211,6 +212,7 @@ Arguments and options (the same on every OS):
 * `--no-git` / `--git`: skip or enable git initialization.
 * `--no-install-hooks` / `--install-hooks`: skip or enable pre-commit and pre-push hook installation.
 * `--no-github-actions` / `--github-actions`: skip or enable GitHub Actions workflow generation.
+* `--docker` / `--no-docker`: include or skip a multi-stage `Dockerfile` and `.dockerignore` (`base`, `web`, and `game` profiles; default off, unsupported on `desktop`).
 * `--config PATH`: load default options from a JSON config file instead of the user config file.
 * `--no-config`: ignore the default user config file.
 * `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
@@ -354,7 +356,7 @@ RepoSeed does not generate:
 
 - authentication or user management
 - databases or data-access layers
-- Dockerfiles or container configuration
+- multi-service container orchestration, devcontainers, or Docker-based dev servers (opt-in single-image `Dockerfile` + `.dockerignore` packaging is supported via `--docker`)
 - cloud infrastructure or deployment configs
 - dashboards, admin UIs, or analytics
 - production-grade architecture (load balancers, queues, observability, etc.)

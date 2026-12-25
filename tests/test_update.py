@@ -416,3 +416,24 @@ def test_update_keyboard_interrupt_exits_130(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+def test_update_docker_project_refreshes_dockerfile_and_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web", docker=True))
+    (project / "Dockerfile").write_text("# drifted\n", encoding="utf-8")
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["DOCKER_UV"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "Dockerfile" in out
+    assert "DOCKER_UV" in out
+    assert "99.0.0" in (project / "Dockerfile").read_text(encoding="utf-8")
+    assert load_metadata(project).versions["DOCKER_UV"] == "99.0.0"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"

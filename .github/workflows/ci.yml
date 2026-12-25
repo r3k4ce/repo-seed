@@ -78,3 +78,9 @@ jobs:
         env:
           REPOSEED_E2E_GAME: "1"
         run: uv run pytest -m e2e
+
+      - name: Scaffold e2e (Docker)
+        if: runner.os == 'Linux'
+        env:
+          REPOSEED_E2E_DOCKER: "1"
+        run: uv run pytest -m e2e -k docker_container_smoke

@@ -118,4 +118,4 @@ __CI_FRONTEND_TEST_STEPS__
         run: npm ci
 
       - name: Check API types are in sync
-        run: uv run scripts/sync_api_types.py --check
+        run: uv run scripts/sync_api_types.py --check__CI_DOCKER_JOB__

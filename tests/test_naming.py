@@ -3,6 +3,7 @@ import pytest
 from reposeed.naming import (
     normalize_project_name,
     package_name,
+    parse_docker_python_tag,
     parse_ruff_target,
     project_name,
 )
@@ -48,3 +49,11 @@ def test_package_name() -> None:
 )
 def test_parse_ruff_target(python: str, expected: str | None) -> None:
     assert parse_ruff_target(python) == expected
+
+
+@pytest.mark.parametrize(
+    ("python", "expected"),
+    [("3.12", "3.12"), ("3.13.2", "3.13.2"), ("latest", "3.12"), ("", "3.12")],
+)
+def test_parse_docker_python_tag(python: str, expected: str) -> None:
+    assert parse_docker_python_tag(python) == expected

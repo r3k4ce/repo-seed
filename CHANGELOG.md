@@ -7,6 +7,7 @@ See the README for the current project description and usage.
 
 ### Added
 
+- Opt-in Docker support (`--docker` / `--no-docker` and interactive wizard prompt) for `base`, `web`, and `game` profiles (rejected on `desktop`), generating single-image multi-stage `Dockerfile` + `.dockerignore`, pinned `DOCKER_UV`/`DOCKER_NODE` base images in `src/reposeed/versions.env`, conditional FastAPI static/SPA serving (`resolve_static_file` with `STATIC_DIR`, `include_in_schema=False`, and unit tests) for `web`/`game`, a `docker` build job in generated CI, a `## Docker` README section, and Linux-only GitHub Actions Docker container smoke tests (`REPOSEED_E2E_DOCKER=1`).
 - GitHub-compatible `CHANGELOG.md` template (Keep a Changelog format) generated in every profile, defaulting to `0.0.0` (`## [Unreleased]` + `## [0.0.0]` and compare/release link hints).
 - Interactive wizard prompt and `--version-format` CLI flag (`0.0.0` or `0.0`, default `0.0.0`) that sets `CHANGELOG.md` and `pyproject.toml` initial version while keeping `frontend/package.json` at valid 3-part SemVer (`0.0.0`).
 - Concise (<60 lines) profile-specific `AGENTS.md` generated in `base`, `desktop`, `web`, and `game` with commands, directory map, anti-cheat guardrails, and `CHANGELOG.md` maintenance guidance; added root `AGENTS.md` for `repo-seed` itself.

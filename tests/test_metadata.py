@@ -159,6 +159,10 @@ def _valid_payload() -> dict[str, object]:
             "'playwright' must be a boolean",
         ),
         (
+            lambda d: {**d, "options": {**d["options"], "docker": "yes"}},  # type: ignore[dict-item]
+            "'docker' must be a boolean",
+        ),
+        (
             lambda d: {**d, "options": {**d["options"], "version_format": "1.0"}},  # type: ignore[dict-item]
             "invalid options.version_format",
         ),
@@ -205,6 +209,47 @@ def test_metadata_playwright_explicit_and_legacy(tmp_path: Path) -> None:
     legacy_meta = load_metadata(legacy_dir)
     assert legacy_meta.options.playwright is None
     assert legacy_meta.options.version_format == "0.0.0"
+
+
+def test_metadata_docker_explicit_and_legacy(tmp_path: Path) -> None:
+    versions = bundled_versions()
+
+    base_docker = _scaffold(tmp_path / "base-docker", replace(BASE, docker=True))
+    base_raw = json.loads((base_docker / METADATA_FILE).read_text(encoding="utf-8"))
+    assert base_raw["options"]["docker"] is True
+    base_meta = load_metadata(base_docker)
+    assert base_meta.options.docker is True
+    assert base_meta.versions["DOCKER_UV"] == versions["DOCKER_UV"]
+    assert "DOCKER_NODE" not in base_meta.versions
+
+    base_default = _scaffold(tmp_path / "base-default", BASE)
+    base_default_raw = json.loads((base_default / METADATA_FILE).read_text(encoding="utf-8"))
+    assert "docker" not in base_default_raw["options"]
+    base_default_meta = load_metadata(base_default)
+    assert base_default_meta.options.docker is None
+    assert "DOCKER_UV" not in base_default_meta.versions
+    assert "DOCKER_NODE" not in base_default_meta.versions
+
+    web_docker = _scaffold(tmp_path / "web-docker", replace(BASE, profile="web", docker=True))
+    web_meta = load_metadata(web_docker)
+    assert web_meta.options.docker is True
+    assert web_meta.versions["DOCKER_UV"] == versions["DOCKER_UV"]
+    assert web_meta.versions["DOCKER_NODE"] == versions["DOCKER_NODE"]
+
+    web_no_docker = _scaffold(
+        tmp_path / "web-no-docker", replace(BASE, profile="web", docker=False)
+    )
+    web_no_docker_raw = json.loads((web_no_docker / METADATA_FILE).read_text(encoding="utf-8"))
+    assert web_no_docker_raw["options"]["docker"] is False
+    web_no_docker_meta = load_metadata(web_no_docker)
+    assert web_no_docker_meta.options.docker is False
+    assert "DOCKER_UV" not in web_no_docker_meta.versions
+    assert "DOCKER_NODE" not in web_no_docker_meta.versions
+
+    legacy_dir = tmp_path / "legacy-docker"
+    legacy_dir.mkdir()
+    (legacy_dir / METADATA_FILE).write_text(json.dumps(_valid_payload()), encoding="utf-8")
+    assert load_metadata(legacy_dir).options.docker is None
 
 
 def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:

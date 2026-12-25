@@ -43,4 +43,4 @@ jobs:
         run: uv run --locked pytest
 
       - name: Vulture
-        run: uv run --locked vulture
+        run: uv run --locked vulture__CI_DOCKER_JOB__

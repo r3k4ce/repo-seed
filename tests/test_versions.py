@@ -22,4 +22,6 @@ def test_load_versions_rejects_bad_value() -> None:
 
 
 def test_bundled_versions_has_every_key() -> None:
-    assert {"UV_MIN", "NODE_MIN", *PIN_PACKAGES} <= bundled_versions().keys()
+    assert {"UV_MIN", "NODE_MIN", "DOCKER_UV", "DOCKER_NODE", *PIN_PACKAGES} <= (
+        bundled_versions().keys()
+    )

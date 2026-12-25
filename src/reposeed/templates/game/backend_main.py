@@ -1,5 +1,5 @@
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+__BACKEND_STATIC_STDLIB_IMPORTS__from fastapi import FastAPI__BACKEND_STATIC_FASTAPI_IMPORTS__
+__BACKEND_STATIC_RESPONSE_IMPORT__from pydantic import BaseModel, Field
 
 from __BACKEND_PACKAGE_NAME__.config import settings
 
@@ -36,4 +36,4 @@ def game_state() -> GameStateResponse:
 
 @app.post("/api/game/score")
 def submit_score(score: ScoreRequest) -> ScoreResponse:
-    return ScoreResponse(score=score.score)
+    return ScoreResponse(score=score.score)__BACKEND_STATIC_SERVING__

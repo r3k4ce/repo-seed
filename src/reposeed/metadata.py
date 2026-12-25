@@ -12,7 +12,7 @@ from typing import cast
 
 from reposeed import __version__
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
-from reposeed.profiles import PROFILES, Profile, include_file, uses_playwright
+from reposeed.profiles import PROFILES, Profile, include_file, uses_docker, uses_playwright
 from reposeed.render import read_template, write_file
 from reposeed.versions import VersionsError
 
@@ -111,6 +111,7 @@ def profile_versions(
     if profile.needs_node:
         keys.add("NODE_MIN")
     playwright_enabled = uses_playwright(profile, options.playwright)
+    docker_enabled = uses_docker(profile, options.docker)
     if playwright_enabled:
         keys.add("NPM_PLAYWRIGHT_TEST")
     for add in profile.uv_adds:
@@ -120,6 +121,7 @@ def profile_versions(
             spec,
             no_github_actions=options.no_github_actions,
             playwright=playwright_enabled,
+            docker=docker_enabled,
         ):
             continue
         for text in (read_template(spec.template), spec.dest):
@@ -157,6 +159,8 @@ def format_metadata(metadata: Metadata) -> str:
     }
     if metadata.options.playwright is not None:
         options_payload["playwright"] = metadata.options.playwright
+    if metadata.options.docker is not None:
+        options_payload["docker"] = metadata.options.docker
     payload: dict[str, object] = {
         "schema_version": metadata.schema_version,
         "reposeed_version": metadata.reposeed_version,
@@ -244,6 +248,12 @@ def _parse_versions(raw: object) -> dict[str, str]:
     return versions
 
 
+def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
+    if key not in mapping:
+        return None
+    return _require_bool(mapping, key)
+
+
 def load_metadata(root: Path) -> Metadata:
     """Read and validate ``.reposeed.json`` inside ``root``."""
     data = _read_metadata_dict(root)
@@ -274,9 +284,8 @@ def load_metadata(root: Path) -> Metadata:
             f"(expected one of: {known_modes})."
         )
 
-    playwright: bool | None = None
-    if "playwright" in raw_options:
-        playwright = _require_bool(raw_options, "playwright")
+    playwright = _optional_bool(raw_options, "playwright")
+    docker = _optional_bool(raw_options, "docker")
     version_format = DEFAULT_VERSION_FORMAT
     if "version_format" in raw_options:
         version_format = _require_str(raw_options, "version_format")
@@ -296,6 +305,7 @@ def load_metadata(root: Path) -> Metadata:
         no_github_actions=_require_bool(raw_options, "no_github_actions"),
         playwright=playwright,
         version_format=version_format,
+        docker=docker,
     )
 
     return Metadata(

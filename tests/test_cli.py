@@ -121,6 +121,7 @@ def test_parse_args_skip_if_exists() -> None:
         ["--bogus"],
         ["--prof", "web"],
         ["--playwright", "--no-playwright"],
+        ["--docker", "--no-docker"],
         ["--git", "--no-git"],
         ["--install-hooks", "--no-install-hooks"],
         ["--github-actions", "--no-github-actions"],
@@ -156,6 +157,8 @@ def test_help_flag(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--no-config" in out
     assert "--playwright" in out
     assert "--no-playwright" in out
+    assert "--docker" in out
+    assert "--no-docker" in out
     assert "--keep-on-error" in out
     assert "--force" in out
     assert "--skip-if-exists" in out
@@ -531,7 +534,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["", "", "", "", "", "", "", "", ""])
+    answers = iter(["", "", "", "", "", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     seen: list[Options] = []
@@ -552,6 +555,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
             force=False,
             name_from_cwd=True,
             version_format="0.0.0",
+            docker=False,
         )
     ]
     out = capsys.readouterr().out
@@ -560,6 +564,7 @@ def test_main_tty_accepts_defaults_on_empty_input(
         assert spec.summary in out
     assert "Summary:" in out
     assert "Version format: 0.0.0" in out
+    assert "Docker:         no" in out
 
 
 def test_main_tty_custom_selections(
@@ -571,7 +576,7 @@ def test_main_tty_custom_selections(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["my-web", "WEB", "3.13", "STRICT", "0.0", "n", "no", "N", "y", "yes"])
+    answers = iter(["my-web", "WEB", "3.13", "STRICT", "0.0", "n", "no", "N", "y", "y", "yes"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     seen: list[Options] = []
@@ -593,6 +598,7 @@ def test_main_tty_custom_selections(
             name_from_cwd=True,
             playwright=True,
             version_format="0.0",
+            docker=True,
         )
     ]
 
@@ -621,7 +627,7 @@ def test_main_tty_playwright_prompt_defaults_and_summary(
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
     prompts: list[str] = []
-    answers = iter(["", profile, "", "", "", "", "", "", answer, ""])
+    answers = iter(["", profile, "", "", "", "", "", "", answer, "", ""])
 
     def fake_input(prompt: str = "") -> str:
         prompts.append(prompt)
@@ -644,6 +650,58 @@ def test_parse_args_playwright_flags() -> None:
     assert parse_args(["--profile", "web"]).playwright is None
     assert parse_args(["--profile", "web", "--playwright"]).playwright is True
     assert parse_args(["--profile", "game", "--no-playwright"]).playwright is False
+
+
+def test_parse_args_docker_flags() -> None:
+    assert parse_args(["--profile", "base"]).docker is None
+    assert parse_args(["--profile", "base", "--docker"]).docker is True
+    assert parse_args(["--profile", "web", "--no-docker"]).docker is False
+
+
+@pytest.mark.parametrize(
+    ("profile", "raw_answers", "expected_docker"),
+    [
+        ("base", ["", "base", "", "", "", "", "", "", "y", ""], True),
+        ("web", ["", "web", "", "", "", "", "", "", "", "", ""], False),
+        ("game", ["", "game", "", "", "", "", "", "", "", "y", ""], True),
+        ("desktop", ["", "desktop", "", "", "", "", "", "", ""], None),
+    ],
+)
+def test_main_tty_docker_prompt_for_supported_profiles_and_skipped_for_desktop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    raw_answers: list[str],
+    expected_docker: bool | None,
+) -> None:
+    folder = tmp_path / "starter"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+
+    prompts: list[str] = []
+    answers = iter(raw_answers)
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main([]) == 0
+    assert len(seen) == 1
+    assert seen[0].docker is expected_docker
+    out = capsys.readouterr().out
+    if expected_docker is None:
+        assert not any("Add Docker support?" in p for p in prompts)
+        assert "Docker:" not in out
+    else:
+        assert any("Add Docker support? [y/N]" in p for p in prompts)
+        assert f"Docker:         {'yes' if expected_docker else 'no'}" in out
 
 
 def test_parse_args_version_format_flags() -> None:
@@ -720,7 +778,7 @@ def test_main_tty_abort_on_decline_confirmation(
     monkeypatch.chdir(folder)
     _set_tty(monkeypatch, stdin=True, stdout=True)
 
-    answers = iter(["", "", "", "", "", "", "", "", "n"])
+    answers = iter(["", "", "", "", "", "", "", "", "", "n"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
@@ -748,6 +806,8 @@ def test_main_tty_abort_on_decline_confirmation(
         ["--no-config"],
         ["--playwright"],
         ["--no-playwright"],
+        ["--docker"],
+        ["--no-docker"],
         ["--version-format", "0.0"],
         ["--skip-if-exists"],
         ["--name", "demo"],

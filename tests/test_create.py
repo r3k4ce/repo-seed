@@ -2552,3 +2552,118 @@ def test_write_metadata_rejects_symlink_pointing_outside_root(tmp_path: Path) ->
     with pytest.raises(UnsafePathError):
         write_metadata(project, PROFILES["base"], BASE, VERSIONS)
     assert outside.read_text(encoding="utf-8") == '{"canary": true}\n'
+
+
+@pytest.mark.parametrize("docker", [True, False])
+def test_desktop_rejects_docker_flags(tmp_path: Path, docker: bool) -> None:
+    project = _project(tmp_path)
+    runner = FakeRunner(project)
+    with pytest.raises(SetupError, match="--docker/--no-docker"):
+        create(replace(DESKTOP, docker=docker), runner, project, tmp_path / "home")
+    assert runner.calls == []
+    assert list(project.iterdir()) == []
+
+
+def test_base_docker_files(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, docker=True), project)
+
+    dockerfile = (project / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim AS builder" in dockerfile
+    assert f"COPY --from=ghcr.io/astral-sh/uv:{VERSIONS['DOCKER_UV']} /uv /uvx /bin/" in dockerfile
+    assert "uv sync --locked --no-install-project --no-dev" in dockerfile
+    assert "COPY README.md ./" in dockerfile
+    assert "uv sync --locked --no-dev --no-editable" in dockerfile
+    assert "FROM python:3.12-slim AS runtime" in dockerfile
+    assert "USER app" in dockerfile
+    assert 'CMD ["python", "-m", "demo_app"]' in dockerfile
+    assert "__" not in dockerfile
+
+    dockerignore = (project / ".dockerignore").read_text(encoding="utf-8")
+    assert ".venv" in dockerignore
+    assert ".env" in dockerignore
+    assert "README.md" not in dockerignore.splitlines()
+
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "  docker:\n" in ci
+    assert "docker build ." in ci
+    assert "__" not in ci
+
+    readme = (project / "README.md").read_text(encoding="utf-8")
+    assert "## Docker" in readme
+    assert "docker build -t demo-app ." in readme
+    assert "docker run --rm demo-app" in readme
+    assert "__" not in readme
+
+
+def test_base_docker_unparseable_python_falls_back_to_3_12(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, python="latest", docker=True), project)
+    dockerfile = (project / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim AS builder" in dockerfile
+    assert "FROM python:3.12-slim AS runtime" in dockerfile
+    assert "latest" not in dockerfile
+
+
+@pytest.mark.parametrize(
+    ("profile", "test_file"), [("web", "test_health.py"), ("game", "test_game_api.py")]
+)
+def test_web_and_game_docker_files(tmp_path: Path, profile: str, test_file: str) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, profile=profile, docker=True), project)
+
+    dockerfile = (project / "Dockerfile").read_text(encoding="utf-8")
+    assert f"FROM node:{VERSIONS['DOCKER_NODE']}-slim AS frontend-builder" in dockerfile
+    assert "FROM python:3.12-slim AS backend-builder" in dockerfile
+    assert f"COPY --from=ghcr.io/astral-sh/uv:{VERSIONS['DOCKER_UV']} /uv /uvx /bin/" in dockerfile
+    assert "uv sync --locked --no-dev --no-editable" in dockerfile
+    assert "FROM python:3.12-slim AS runtime" in dockerfile
+    assert "STATIC_DIR=/app/static" in dockerfile
+    assert "USER app" in dockerfile
+    assert "EXPOSE 8000" in dockerfile
+    assert "HEALTHCHECK" in dockerfile
+    assert "urllib.request.urlopen('http://127.0.0.1:8000/api/health'" in dockerfile
+    assert (
+        'CMD ["uvicorn", "demo_app_backend.main:app", "--host", "0.0.0.0", "--port", "8000"]'
+        in dockerfile
+    )
+    assert "__" not in dockerfile
+
+    dockerignore = (project / ".dockerignore").read_text(encoding="utf-8")
+    assert "frontend/node_modules" in dockerignore
+    assert "backend/.venv" in dockerignore
+    assert "!backend/README.md" in dockerignore
+
+    config = (project / "backend/src/demo_app_backend/config.py").read_text(encoding="utf-8")
+    assert "static_dir: str | None = None" in config
+    assert "__" not in config
+
+    main_py = (project / "backend/src/demo_app_backend/main.py").read_text(encoding="utf-8")
+    assert "def resolve_static_file(" in main_py
+    assert "include_in_schema=False" in main_py
+    assert "__" not in main_py
+
+    test_py = (project / "backend/tests" / test_file).read_text(encoding="utf-8")
+    assert "resolve_static_file" in test_py
+    assert "test_resolve_static_file_serves_assets_and_spa_fallback" in test_py
+    assert "test_resolve_static_file_rejects_unknown_api_and_missing_index" in test_py
+    assert "__" not in test_py
+
+    ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "  docker:\n" in ci
+    assert "docker build ." in ci
+    assert "__" not in ci
+
+    readme = (project / "README.md").read_text(encoding="utf-8")
+    assert "## Docker" in readme
+    assert "docker build -t demo-app ." in readme
+    assert "docker run --rm -p 8000:8000 demo-app" in readme
+    assert "__" not in readme
+
+
+def test_docker_respects_no_github_actions(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _create(replace(BASE, docker=True, no_github_actions=True), project)
+    assert (project / "Dockerfile").is_file()
+    assert (project / ".dockerignore").is_file()
+    assert not (project / ".github").exists()

@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from reposeed.config import PYTHON_VERSION_RE
-from reposeed.profiles import PROFILES, uses_playwright
+from reposeed.profiles import PROFILES, Profile, uses_docker, uses_playwright
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
@@ -58,6 +58,22 @@ def _format_bool(value: bool) -> str:
     return "yes" if value else "no"
 
 
+def _print_summary(chosen: "Options", profile_spec: Profile) -> None:
+    print("\nSummary:")
+    print(f"  Project name:   {chosen.name}")
+    print(f"  Profile:        {chosen.profile}")
+    print(f"  Python version: {chosen.python}")
+    print(f"  Pyright mode:   {chosen.type_mode}")
+    print(f"  Version format: {chosen.version_format}")
+    print(f"  Git init:       {_format_bool(not chosen.no_git)}")
+    print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
+    print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
+    if profile_spec.needs_node and chosen.playwright is not None:
+        print(f"  Playwright E2E: {_format_bool(chosen.playwright)}")
+    if profile_spec.supports_docker and chosen.docker is not None:
+        print(f"  Docker:         {_format_bool(chosen.docker)}")
+
+
 def prompt_options(
     defaults: "Options",
     type_modes: Sequence[str],
@@ -91,6 +107,12 @@ def prompt_options(
             "Add Playwright E2E tests?",
             default=uses_playwright(profile_spec, defaults.playwright),
         )
+    docker: bool | None = defaults.docker
+    if profile_spec.supports_docker:
+        docker = _prompt_bool(
+            "Add Docker support?",
+            default=uses_docker(profile_spec, defaults.docker),
+        )
 
     chosen = replace(
         defaults,
@@ -103,19 +125,10 @@ def prompt_options(
         no_github_actions=not github_actions,
         playwright=playwright,
         version_format=version_format,
+        docker=docker,
     )
 
-    print("\nSummary:")
-    print(f"  Project name:   {chosen.name}")
-    print(f"  Profile:        {chosen.profile}")
-    print(f"  Python version: {chosen.python}")
-    print(f"  Pyright mode:   {chosen.type_mode}")
-    print(f"  Version format: {chosen.version_format}")
-    print(f"  Git init:       {_format_bool(not chosen.no_git)}")
-    print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
-    print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
-    if profile_spec.needs_node and chosen.playwright is not None:
-        print(f"  Playwright E2E: {_format_bool(chosen.playwright)}")
+    _print_summary(chosen, profile_spec)
 
     if not _prompt_bool("\nProceed with scaffolding?", default=True):
         return None

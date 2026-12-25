@@ -46,6 +46,7 @@ class Options:
     playwright: bool | None = None
     version_format: str = DEFAULT_VERSION_FORMAT
     skip_if_exists: bool = False
+    docker: bool | None = None
 
 
 def _help_epilog() -> str:
@@ -174,6 +175,21 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Skip Playwright E2E tests (web/game profiles).",
     )
+    docker_group = parser.add_mutually_exclusive_group()
+    docker_group.add_argument(
+        "--docker",
+        dest="docker",
+        action="store_true",
+        default=None,
+        help="Include a Dockerfile and .dockerignore (base/web/game profiles; default off).",
+    )
+    docker_group.add_argument(
+        "--no-docker",
+        dest="docker",
+        action="store_false",
+        default=None,
+        help="Skip Dockerfile generation (base/web/game profiles).",
+    )
     _add_config_flags(parser)
     parser.add_argument(
         "--keep-on-error",
@@ -277,6 +293,7 @@ def _options_from_namespace(
         playwright=namespace.playwright,
         version_format=version_format if version_format is not None else DEFAULT_VERSION_FORMAT,
         skip_if_exists=bool(namespace.skip_if_exists),
+        docker=namespace.docker,
     )
 
 
@@ -295,6 +312,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.no_install_hooks is not None,
             namespace.no_github_actions is not None,
             namespace.playwright is not None,
+            namespace.docker is not None,
             namespace.config is not None,
             namespace.no_config,
             namespace.keep_on_error,

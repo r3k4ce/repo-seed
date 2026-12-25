@@ -19,4 +19,4 @@ Backend source lives in backend/src/__BACKEND_PACKAGE_NAME__/. Frontend source l
     uv run scripts/check.py
     uv run scripts/fix.py
     uv --directory backend run uvicorn __BACKEND_PACKAGE_NAME__.main:app --reload
-    npm --prefix frontend run dev
+    npm --prefix frontend run dev__README_DOCKER__

@@ -4,6 +4,7 @@ import re
 
 DEFAULT_PROJECT_NAME = "python-project"
 DEFAULT_RUFF_TARGET = "py312"
+DEFAULT_DOCKER_PYTHON = "3.12"
 
 
 def normalize_project_name(raw: str) -> str | None:
@@ -30,3 +31,11 @@ def parse_ruff_target(python: str) -> str | None:
     if match is None:
         return None
     return f"py{match.group(1)}{match.group(2)}"
+
+
+def parse_docker_python_tag(python: str) -> str:
+    """Extract a Docker Hub Python tag like ``3.12`` or ``3.13.2``, else default to ``3.12``."""
+    match = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", python)
+    if match is None:
+        return DEFAULT_DOCKER_PYTHON
+    return match.group(1)

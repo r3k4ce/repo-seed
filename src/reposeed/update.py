@@ -11,7 +11,14 @@ import reposeed.check
 from reposeed.check import CheckReport, FileDrift
 from reposeed.create import build_context
 from reposeed.metadata import METADATA_FILE, Metadata, write_metadata
-from reposeed.profiles import PROFILES, FileSpec, Profile, include_file, uses_playwright
+from reposeed.profiles import (
+    PROFILES,
+    FileSpec,
+    Profile,
+    include_file,
+    uses_docker,
+    uses_playwright,
+)
 from reposeed.render import append_file, normalize_lf, read_template, render, write_file
 
 ActionKind = Literal["create", "overwrite", "replace_block", "conflict"]
@@ -115,12 +122,14 @@ def _active_specs_by_path(
 ) -> dict[str, FileSpec]:
     options = metadata.options
     playwright_enabled = uses_playwright(profile, options.playwright)
+    docker_enabled = uses_docker(profile, options.docker)
     specs: dict[str, FileSpec] = {}
     for spec in profile.files:
         if not include_file(
             spec,
             no_github_actions=options.no_github_actions,
             playwright=playwright_enabled,
+            docker=docker_enabled,
         ):
             continue
         rel_path = render(spec.dest, context, source=spec.dest)
