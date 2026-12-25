@@ -5,6 +5,15 @@ See the README for the current project description and usage.
 
 ## [Unreleased]
 
+### Added
+
+- **Ownership tiers (`managed` vs `starter`)**: `FileSpec.ownership` marks starter source files, starter tests, `README.md`, `CHANGELOG.md`, `AGENTS.md`, `frontend/package.json`, `frontend/index.html`, and `frontend/src/api/schema.d.ts` as `starter` across all four profiles (`base`, `desktop`, `web`, `game`). Default `reposeed check`, `reposeed diff`, and `reposeed update` skip `starter` files unless explicitly opted in with `--only` + `--force`.
+- **Schema v2 `.reposeed.json` per-file baselines**: stores normalized LF SHA-256 hashes and zlib-compressed base64 baseline snapshots for all active managed write-mode files, while maintaining backward compatibility with `schema_version = 1` repositories.
+- **Three-way merge and conflict modes for `reposeed update`**: preserves local-only edits when upstream did not change, performs a 3-way merge across `(baseline, actual, expected)` via `git merge-file -p` with a pure-Python `difflib.SequenceMatcher` fallback when both sides changed, and adds `--conflict {inline,rej,skip}` (default `inline`), `--force`, and `--dry-run` previews (`create`, `overwrite`, `merge`, `keep`, `conflict`).
+- **Actionable append-mode diffs**: `reposeed diff` now renders a unified diff between recorded and expected append blocks (or the expected template block when no block delta exists) for modified `append`-mode files (`pyproject.toml`, `.gitignore`).
+- **Strict `--only` filter validation**: `reposeed check`, `reposeed diff`, and `reposeed update` exit with status `2` when any `--only` pattern matches zero active files.
+- **Python dependency pin sync**: `reposeed update` synchronizes changed `uv_adds` pins via `uv add` before refreshing `.reposeed.json` (keeping `.reposeed.json` unchanged if `uv add` fails or conflicts remain), with `--no-sync-deps` to opt out and keep recorded `uv_adds` pins unchanged.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

@@ -8,11 +8,34 @@ from pathlib import Path
 from typing import Literal
 
 from reposeed import __version__
+from reposeed.cli import Options
 from reposeed.create import build_context
-from reposeed.metadata import Metadata, load_metadata, profile_versions, read_contained_bytes
-from reposeed.profiles import PROFILES, include_file, uses_docker, uses_playwright
+from reposeed.metadata import (
+    FileBaseline,
+    Metadata,
+    decode_baseline,
+    load_metadata,
+    normalize_write_text,
+    profile_versions,
+    read_contained_bytes,
+    sha256_text,
+)
+from reposeed.profiles import (
+    PROFILES,
+    FileSpec,
+    Profile,
+    include_file,
+    uses_docker,
+    uses_playwright,
+)
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
+
+ChangeKind = Literal["missing", "local_only", "upstream_only", "both_changed", "unknown_baseline"]
+
+
+class FilterError(ValueError):
+    """Raised when an ``--only`` filter pattern matches no active files."""
 
 
 @dataclass(frozen=True)
@@ -33,6 +56,9 @@ class FileDrift:
     status: Literal["missing", "modified"]
     actual: str
     expected: str
+    change_kind: ChangeKind = "unknown_baseline"
+    baseline: str | None = None
+    recorded_expected: str = ""
 
 
 @dataclass(frozen=True)
@@ -79,48 +105,107 @@ def _contains_block(actual: str, expected_block: str) -> bool:
     return f"\n{needle}\n" in f"\n{haystack}\n"
 
 
-def _check_file_drift(root_real: Path, rel_path: str, mode: str, rendered: str) -> FileDrift | None:
+def _check_append_drift(
+    root_real: Path,
+    rel_path: str,
+    rendered: str,
+    recorded_rendered: str,
+) -> FileDrift | None:
     raw_bytes = read_contained_bytes(root_real, rel_path)
-    if mode == "append":
-        expected = normalize_lf(rendered).lstrip("\n").rstrip("\n") + "\n"
-        if raw_bytes is None:
-            return FileDrift(
-                path=rel_path,
-                mode="append",
-                status="missing",
-                actual="",
-                expected=expected,
-            )
-        actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
-        if not _contains_block(actual, expected):
-            return FileDrift(
-                path=rel_path,
-                mode="append",
-                status="modified",
-                actual=actual,
-                expected=expected,
-            )
-        return None
-
-    expected = normalize_lf(rendered).rstrip("\n") + "\n"
+    expected = normalize_lf(rendered).lstrip("\n").rstrip("\n") + "\n"
+    recorded_expected = normalize_lf(recorded_rendered).lstrip("\n").rstrip("\n") + "\n"
     if raw_bytes is None:
+        return FileDrift(
+            path=rel_path,
+            mode="append",
+            status="missing",
+            actual="",
+            expected=expected,
+            change_kind="missing",
+            recorded_expected=recorded_expected,
+        )
+    actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
+    if not _contains_block(actual, expected):
+        return FileDrift(
+            path=rel_path,
+            mode="append",
+            status="modified",
+            actual=actual,
+            expected=expected,
+            change_kind="unknown_baseline",
+            recorded_expected=recorded_expected,
+        )
+    return None
+
+
+def _classify_write_change(
+    rel_path: str,
+    actual: str,
+    expected: str,
+    stored_baseline: FileBaseline | None,
+) -> tuple[ChangeKind, str | None]:
+    if stored_baseline is None:
+        return "unknown_baseline", None
+    baseline_text = decode_baseline(stored_baseline, label=f"files['{rel_path}']")
+    if sha256_text(expected) == stored_baseline.sha256:
+        return "local_only", baseline_text
+    if sha256_text(actual) == stored_baseline.sha256:
+        return "upstream_only", baseline_text
+    return "both_changed", baseline_text
+
+
+def _check_write_drift(
+    root_real: Path,
+    rel_path: str,
+    rendered: str,
+    stored_baseline: FileBaseline | None,
+) -> FileDrift | None:
+    raw_bytes = read_contained_bytes(root_real, rel_path)
+    expected = normalize_write_text(rendered)
+    if raw_bytes is None:
+        baseline_text = (
+            decode_baseline(stored_baseline, label=f"files['{rel_path}']")
+            if stored_baseline is not None
+            else None
+        )
         return FileDrift(
             path=rel_path,
             mode="write",
             status="missing",
             actual="",
             expected=expected,
+            change_kind="missing",
+            baseline=baseline_text,
         )
     actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
-    if actual != expected:
-        return FileDrift(
-            path=rel_path,
-            mode="write",
-            status="modified",
-            actual=actual,
-            expected=expected,
-        )
-    return None
+    if actual == expected:
+        return None
+    change_kind, baseline_text = _classify_write_change(rel_path, actual, expected, stored_baseline)
+    return FileDrift(
+        path=rel_path,
+        mode="write",
+        status="modified",
+        actual=actual,
+        expected=expected,
+        change_kind=change_kind,
+        baseline=baseline_text,
+    )
+
+
+def _validate_only_patterns(
+    only: Sequence[str],
+    eligible_paths: Sequence[str],
+    skipped_starter_paths: Sequence[str],
+) -> None:
+    for raw in only:
+        if any(_matches_only(path, (raw,)) for path in eligible_paths):
+            continue
+        if any(_matches_only(path, (raw,)) for path in skipped_starter_paths):
+            raise FilterError(
+                f"--only pattern '{raw}' matched only starter file(s); "
+                "pass --force to include starter files."
+            )
+        raise FilterError(f"--only pattern '{raw}' matched no managed files.")
 
 
 def _compute_pin_deltas(
@@ -136,7 +221,39 @@ def _compute_pin_deltas(
     return pin_deltas
 
 
-def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
+def _partition_active_specs(
+    profile: Profile,
+    options: Options,
+    context: Mapping[str, str],
+    *,
+    allow_starter: bool,
+) -> tuple[list[tuple[FileSpec, str]], list[str]]:
+    eligible: list[tuple[FileSpec, str]] = []
+    skipped_starter: list[str] = []
+    playwright = uses_playwright(profile, options.playwright)
+    docker = uses_docker(profile, options.docker)
+    for spec in profile.files:
+        if not include_file(
+            spec,
+            no_github_actions=options.no_github_actions,
+            playwright=playwright,
+            docker=docker,
+        ):
+            continue
+        rel_path = render(spec.dest, context, source=spec.dest)
+        if spec.ownership == "starter" and not allow_starter:
+            skipped_starter.append(rel_path)
+            continue
+        eligible.append((spec, rel_path))
+    return eligible, skipped_starter
+
+
+def inspect_repo(
+    root: Path,
+    *,
+    only: Sequence[str] = (),
+    include_starter: bool = False,
+) -> CheckReport:
     """Inspect ``root`` for pin and template drift without modifying any files."""
     metadata = load_metadata(root)
     root_real = root.resolve(strict=True)
@@ -151,23 +268,29 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
     )
 
     context = build_context(profile, options, current_versions)
-    file_drifts: list[FileDrift] = []
+    recorded_versions = {**current_versions, **metadata.versions}
+    recorded_context = build_context(profile, options, recorded_versions)
 
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
-        rel_path = render(spec.dest, context, source=spec.dest)
+    eligible, skipped_starter = _partition_active_specs(
+        profile,
+        options,
+        context,
+        allow_starter=bool(only) and include_starter,
+    )
+    if only:
+        _validate_only_patterns(only, [path for _, path in eligible], skipped_starter)
+
+    file_drifts: list[FileDrift] = []
+    for spec, rel_path in eligible:
         if not _matches_only(rel_path, only):
             continue
-        rendered = render(read_template(spec.template), context, source=spec.template)
-        drift = _check_file_drift(root_real, rel_path, spec.mode, rendered)
+        template_text = read_template(spec.template)
+        rendered = render(template_text, context, source=spec.template)
+        if spec.mode == "append":
+            recorded_rendered = render(template_text, recorded_context, source=spec.template)
+            drift = _check_append_drift(root_real, rel_path, rendered, recorded_rendered)
+        else:
+            drift = _check_write_drift(root_real, rel_path, rendered, metadata.files.get(rel_path))
         if drift is not None:
             file_drifts.append(drift)
 
@@ -227,6 +350,23 @@ def format_check_report(report: CheckReport) -> str:
     return "\n".join(lines)
 
 
+def _format_append_diff(drift: FileDrift) -> str:
+    if drift.status == "missing":
+        return f"# {drift.path} (append): file is missing"
+    header = f"# {drift.path} (append): expected template block not found in target file"
+    if drift.recorded_expected and drift.recorded_expected != drift.expected:
+        diff_lines = list(
+            difflib.unified_diff(
+                drift.recorded_expected.splitlines(keepends=True),
+                drift.expected.splitlines(keepends=True),
+                fromfile=f"a/{drift.path} (recorded block)",
+                tofile=f"b/{drift.path} (expected block)",
+            )
+        )
+        return f"{header}\n{''.join(diff_lines).rstrip(chr(10))}"
+    return f"{header}\n# Expected template block:\n{drift.expected.rstrip(chr(10))}"
+
+
 def format_diff_report(report: CheckReport) -> str:
     """Format pin delta table and unified diffs for ``reposeed diff``."""
     sections: list[str] = []
@@ -247,26 +387,32 @@ def format_diff_report(report: CheckReport) -> str:
                 )
             )
             sections.append("".join(diff_lines).rstrip("\n"))
-        elif drift.status == "missing":
-            sections.append(f"# {drift.path} (append): file is missing")
         else:
-            sections.append(
-                f"# {drift.path} (append): expected template block not found in target file"
-            )
+            sections.append(_format_append_diff(drift))
 
     return "\n\n".join(sections)
 
 
-def run_check(root: Path, *, only: Sequence[str] = ()) -> int:
+def run_check(
+    root: Path,
+    *,
+    only: Sequence[str] = (),
+    include_starter: bool = False,
+) -> int:
     """Execute ``reposeed check`` and return exit status 0 (clean) or 1 (drift)."""
-    report = inspect_repo(root, only=only)
+    report = inspect_repo(root, only=only, include_starter=include_starter)
     print(format_check_report(report))
     return 1 if report.has_drift else 0
 
 
-def run_diff(root: Path, *, only: Sequence[str] = ()) -> int:
+def run_diff(
+    root: Path,
+    *,
+    only: Sequence[str] = (),
+    include_starter: bool = False,
+) -> int:
     """Execute ``reposeed diff`` and return exit status 0."""
-    report = inspect_repo(root, only=only)
+    report = inspect_repo(root, only=only, include_starter=include_starter)
     output = format_diff_report(report)
     if output:
         print(output)

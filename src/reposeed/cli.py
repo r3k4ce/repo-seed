@@ -427,6 +427,11 @@ def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
             "Limit inspection to matching managed paths, directory prefixes, or globs (repeatable)."
         ),
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Include starter files when paired with --only.",
+    )
     return parser
 
 
@@ -440,17 +445,18 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         namespace = _inspect_parser(command, description).parse_args(args)
         target: Path = namespace.path
         only: list[str] = namespace.only
+        force = bool(namespace.force)
     except KeyboardInterrupt:
         return 130
 
-    from reposeed.check import run_check, run_diff
+    from reposeed.check import FilterError, run_check, run_diff
     from reposeed.metadata import MetadataError
 
     try:
         if command == "check":
-            return run_check(target, only=only)
-        return run_diff(target, only=only)
-    except MetadataError as error:
+            return run_check(target, only=only, include_starter=force)
+        return run_diff(target, only=only, include_starter=force)
+    except (MetadataError, FilterError) as error:
         return _fail(2, error)
     except (VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)
@@ -491,6 +497,27 @@ def _update_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow updating a git repository with uncommitted changes.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Overwrite conflicting write-mode files and allow targeting starter files with --only."
+        ),
+    )
+    parser.add_argument(
+        "--conflict",
+        choices=("inline", "rej", "skip"),
+        default="inline",
+        help=(
+            "How to handle 3-way merge conflicts: inline markers, .rej patch files, or skip "
+            "(default: inline)."
+        ),
+    )
+    parser.add_argument(
+        "--no-sync-deps",
+        action="store_true",
+        help="Skip running 'uv add' for changed Python pins and keep recorded pins unchanged.",
+    )
     return parser
 
 
@@ -501,15 +528,37 @@ def _run_update(args: Sequence[str]) -> int:
         dry_run = bool(namespace.dry_run)
         only: list[str] = namespace.only
         allow_dirty = bool(namespace.allow_dirty)
+        force = bool(namespace.force)
+        conflict: str = namespace.conflict
+        sync_deps = not bool(namespace.no_sync_deps)
     except KeyboardInterrupt:
         return 130
 
+    from reposeed.check import FilterError
     from reposeed.metadata import MetadataError
-    from reposeed.update import UpdateError, run_update
+    from reposeed.update import ConflictMode, UpdateError, UpdateOptions, run_update
+
+    resolved_conflict: ConflictMode
+    if conflict == "rej":
+        resolved_conflict = "rej"
+    elif conflict == "skip":
+        resolved_conflict = "skip"
+    else:
+        resolved_conflict = "inline"
 
     try:
-        return run_update(target, only=only, dry_run=dry_run, allow_dirty=allow_dirty)
-    except MetadataError as error:
+        return run_update(
+            target,
+            UpdateOptions(
+                only=tuple(only),
+                dry_run=dry_run,
+                allow_dirty=allow_dirty,
+                force=force,
+                conflict=resolved_conflict,
+                sync_deps=sync_deps,
+            ),
+        )
+    except (MetadataError, FilterError) as error:
         return _fail(2, error)
     except (UpdateError, VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)

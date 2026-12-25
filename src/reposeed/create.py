@@ -799,13 +799,25 @@ def _scaffold_files_and_deps(
             tracker,
             dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
         )
-        write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+        write_metadata(
+            prepared.root,
+            prepared.profile,
+            options,
+            prepared.versions,
+            context=prepared.context,
+        )
         _sync_tracker(tracker)
         return
 
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
-    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+    write_metadata(
+        prepared.root,
+        prepared.profile,
+        options,
+        prepared.versions,
+        context=prepared.context,
+    )
     _sync_tracker(tracker)
 
 
