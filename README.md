@@ -1,5 +1,6 @@
 # RepoSeed
 
+[![Release](https://img.shields.io/github/v/release/r3k4ce/repo-seed?style=flat-square)](https://github.com/r3k4ce/repo-seed/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey?style=flat-square)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-lightgrey?style=flat-square)](#requirements)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square&logo=opensourceinitiative&logoColor=white)](LICENSE)
