@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import reposeed.check
+import reposeed.cli
 import reposeed.create
 import reposeed.update
 from reposeed.cli import Options, main
@@ -95,6 +96,15 @@ def test_help_documents_update_subcommand(capsys: pytest.CaptureFixture[str]) ->
     assert "--dry-run" in update_out
     assert "--only" in update_out
     assert "--allow-dirty" in update_out
+    assert "--python" in update_out
+    assert "--type-mode" in update_out
+    assert "--version-format" in update_out
+    assert "--github-actions" in update_out
+    assert "--no-github-actions" in update_out
+    assert "--playwright" in update_out
+    assert "--no-playwright" in update_out
+    assert "--reconfigure" in update_out
+    assert "-i" in update_out
 
 
 def test_update_clean_project_is_noop(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -437,3 +447,314 @@ def test_update_docker_project_refreshes_dockerfile_and_pins(
     assert load_metadata(project).versions["DOCKER_UV"] == "99.0.0"
     assert main(["check", str(project)]) == 0
     assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_python_and_type_mode_updates_templates_append_block_and_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", type_mode="strict"))
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + "\n[tool.custom]\nflag = true\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    before = tree(project)
+    assert (
+        main(["update", str(project), "--python", "3.13", "--type-mode", "standard", "--dry-run"])
+        == 0
+    )
+    dry_out = capsys.readouterr().out
+    assert tree(project) == before
+    assert "Dry run: no files will be modified." in dry_out
+    assert "update (append block)  pyproject.toml" in dry_out
+    assert "options.python: 3.12 -> 3.13" in dry_out
+    assert "options.type_mode: strict -> standard" in dry_out
+    assert f"refresh  {METADATA_FILE}" in dry_out
+
+    assert main(["update", str(project), "--python", "3.13", "--type-mode", "standard"]) == 0
+    out = capsys.readouterr().out
+    assert "updated (append block)  pyproject.toml" in out
+    assert "options.python: 3.12 -> 3.13" in out
+    assert "options.type_mode: strict -> standard" in out
+    assert "'uv sync'" in out
+
+    updated_pyproject = pyproject.read_text(encoding="utf-8")
+    assert 'target-version = "py313"' in updated_pyproject
+    assert 'pythonVersion = "3.13"' in updated_pyproject
+    assert 'typeCheckingMode = "standard"' in updated_pyproject
+    assert "[tool.custom]\nflag = true\n" in updated_pyproject
+
+    meta = load_metadata(project)
+    assert meta.options.python == "3.13"
+    assert meta.options.type_mode == "standard"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_version_format_updates_templates_and_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, version_format="0.0.0"))
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--version-format", "0.0"]) == 0
+    out = capsys.readouterr().out
+    assert "options.version_format: 0.0.0 -> 0.0" in out
+    assert load_metadata(project).options.version_format == "0.0"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_no_github_actions_deletes_unmodified_workflow_and_reenables(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    assert ci_path.is_file()
+    capsys.readouterr()
+
+    before = tree(project)
+    assert main(["update", str(project), "--no-github-actions", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert tree(project) == before
+    assert "delete  .github/workflows/ci.yml" in dry_out
+    assert "options.no_github_actions: false -> true" in dry_out
+
+    assert main(["update", str(project), "--no-github-actions"]) == 0
+    out = capsys.readouterr().out
+    assert "deleted  .github/workflows/ci.yml" in out
+    assert not ci_path.exists()
+    assert load_metadata(project).options.no_github_actions is True
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    assert main(["update", str(project), "--github-actions"]) == 0
+    re_out = capsys.readouterr().out
+    assert "created  .github/workflows/ci.yml" in re_out
+    assert "options.no_github_actions: true -> false" in re_out
+    assert ci_path.is_file()
+    assert load_metadata(project).options.no_github_actions is False
+    assert main(["check", str(project)]) == 0
+
+
+def test_update_no_github_actions_conflicts_on_locally_edited_workflow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    edited = ci_path.read_text(encoding="utf-8") + "\n# local edit\n"
+    ci_path.write_text(edited, encoding="utf-8")
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-github-actions"]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  .github/workflows/ci.yml" in out
+    assert "deactivated conditional file was modified locally" in out
+    assert "kept unchanged due to unresolved conflicts" in out
+    assert ci_path.read_text(encoding="utf-8") == edited
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert load_metadata(project).options.no_github_actions is False
+
+
+def test_update_playwright_enable_and_disable_on_web_profile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web"))
+    pw_config = project / "frontend/playwright.config.ts"
+    pw_spec = project / "frontend/tests/web-smoke.spec.ts"
+    assert not pw_config.exists()
+    assert not pw_spec.exists()
+    assert "NPM_PLAYWRIGHT_TEST" not in load_metadata(project).versions
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--playwright"]) == 0
+    out = capsys.readouterr().out
+    assert "created  frontend/playwright.config.ts" in out
+    assert "created  frontend/tests/web-smoke.spec.ts" in out
+    assert "updated  scripts/check.py" in out
+    assert "updated  scripts/fix.py" in out
+    assert "updated (append block)  .gitignore" in out
+    assert "options.playwright: false -> true" in out
+    assert "NPM_PLAYWRIGHT_TEST" in out
+    assert "'npm --prefix frontend install'" in out
+    assert "'npm --prefix frontend exec playwright install chromium'" in out
+
+    assert pw_config.is_file()
+    assert pw_spec.is_file()
+    assert "playwright-report/" in (project / ".gitignore").read_text(encoding="utf-8")
+    assert "test:e2e" in (project / "scripts/check.py").read_text(encoding="utf-8")
+    meta = load_metadata(project)
+    assert meta.options.playwright is True
+    assert meta.versions["NPM_PLAYWRIGHT_TEST"] == bundled_versions()["NPM_PLAYWRIGHT_TEST"]
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    # Disabling Playwright removes unmodified Playwright files and removes pin.
+    assert main(["update", str(project), "--no-playwright"]) == 0
+    off_out = capsys.readouterr().out
+    assert "deleted  frontend/playwright.config.ts" in off_out
+    assert "deleted  frontend/tests/web-smoke.spec.ts" in off_out
+    assert "options.playwright: true -> false" in off_out
+    assert not pw_config.exists()
+    assert not pw_spec.exists()
+    off_meta = load_metadata(project)
+    assert off_meta.options.playwright is False
+    assert "NPM_PLAYWRIGHT_TEST" not in off_meta.versions
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_no_playwright_conflicts_on_edited_spec_in_game_profile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="game"))
+    spec_path = project / "frontend/tests/game-smoke.spec.ts"
+    edited = spec_path.read_text(encoding="utf-8") + "\n// custom test\n"
+    spec_path.write_text(edited, encoding="utf-8")
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-playwright"]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  frontend/tests/game-smoke.spec.ts" in out
+    assert spec_path.read_text(encoding="utf-8") == edited
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+
+@pytest.mark.parametrize(
+    ("profile", "flag"),
+    [
+        ("base", "--playwright"),
+        ("base", "--no-playwright"),
+        ("desktop", "--playwright"),
+        ("desktop", "--no-playwright"),
+    ],
+)
+def test_update_rejects_playwright_flags_on_non_node_profiles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], profile: str, flag: str
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    capsys.readouterr()
+
+    assert main(["update", str(project), flag]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--playwright/--no-playwright only applies to profiles with a frontend" in captured.err
+
+
+def test_update_rejects_invalid_python_version_and_conflicting_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "not-a-version"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Invalid Python version" in captured.err
+
+    for bad_args in (
+        ["update", str(project), "--github-actions", "--no-github-actions"],
+        ["update", str(project), "--playwright", "--no-playwright"],
+    ):
+        with pytest.raises(SystemExit) as info:
+            main(bad_args)
+        assert info.value.code == 2
+
+
+@pytest.mark.parametrize("flag", ["--reconfigure", "-i"])
+def test_update_reconfigure_requires_interactive_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    project = _scaffold(tmp_path)
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: False)
+    capsys.readouterr()
+
+    assert main(["update", str(project), flag]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--reconfigure requires an interactive terminal" in captured.err
+
+
+def test_update_reconfigure_interactive_applies_aborts_and_noops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web"))
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    # Pressing Enter on every prompt keeps saved options and is a no-op.
+    before = tree(project)
+    noop_answers = iter(["", "", "", "", "", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(noop_answers))
+    assert main(["update", str(project), "--reconfigure"]) == 0
+    noop_out = capsys.readouterr().out
+    assert "Summary:" in noop_out
+    assert "Already up to date." in noop_out
+    assert tree(project) == before
+
+    # Declining confirmation aborts cleanly with exit code 130.
+    abort_answers = iter(["3.13", "strict", "0.0", "y", "y", "n"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(abort_answers))
+    assert main(["update", str(project), "-i"]) == 130
+    abort_out = capsys.readouterr().out
+    assert "Aborted." in abort_out
+    assert tree(project) == before
+
+    # Confirming changes applies updates and persists .reposeed.json.
+    apply_answers = iter(["3.13", "", "", "y", "y", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(apply_answers))
+    assert main(["update", str(project), "--reconfigure"]) == 0
+    apply_out = capsys.readouterr().out
+    assert "options.python: 3.12 -> 3.13" in apply_out
+    assert "options.playwright: false -> true" in apply_out
+    assert (project / "frontend/playwright.config.ts").is_file()
+    meta = load_metadata(project)
+    assert meta.options.python == "3.13"
+    assert meta.options.playwright is True
+    assert main(["check", str(project)]) == 0
+
+
+def test_update_deactivated_symlink_refused_without_unlinking_outside_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    outside = tmp_path / "outside_ci.yml"
+    outside.write_bytes(ci_path.read_bytes())
+    ci_path.unlink()
+    try:
+        ci_path.symlink_to(outside)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlinks unavailable on this platform: {error}")
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-github-actions"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+    assert outside.is_file()
+
+
+def test_update_only_with_option_flags_preserves_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13", "--only", "pyproject.toml"]) == 0
+    out = capsys.readouterr().out
+    assert "updated (append block)  pyproject.toml" in out
+    assert "kept unchanged (partial update with --only)" in out
+    assert 'pythonVersion = "3.13"' in (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert load_metadata(project).options.python == "3.12"

@@ -5,6 +5,10 @@ See the README for the current project description and usage.
 
 ## [Unreleased]
 
+### Added
+
+- **Option overrides and interactive reconfiguration in `reposeed update`**: added `--python`, `--type-mode`, `--version-format`, `--github-actions`/`--no-github-actions`, `--playwright`/`--no-playwright`, and `--reconfigure`/`-i` flags to evolve mutable post-scaffold options, preview option/file deltas in `--dry-run`, safely delete unmodified deactivated conditional files (flagging locally edited ones as conflicts with symlink-safe containment), print dependency sync reminders when pins change, and persist updated options to `.reposeed.json`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

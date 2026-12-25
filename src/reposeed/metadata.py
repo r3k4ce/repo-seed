@@ -92,6 +92,20 @@ def read_contained_bytes(root_real: Path, rel_path: str | Path) -> bytes | None:
         return handle.read()
 
 
+def delete_contained_file(root_real: Path, rel_path: str | Path) -> bool:
+    """Delete ``rel_path`` under ``root_real`` only if it is a contained regular file.
+
+    Returns ``True`` if the file was deleted, or ``False`` if it does not exist.
+    Raises ``UnsafePathError`` if any relative path component is a symlink or if
+    the resolved path escapes ``root_real``.
+    """
+    resolved = _validate_contained_path(root_real, rel_path)
+    if resolved is None:
+        return False
+    resolved.unlink()
+    return True
+
+
 @dataclass(frozen=True)
 class Metadata:
     """Parsed contents of a repository's ``.reposeed.json`` file."""
