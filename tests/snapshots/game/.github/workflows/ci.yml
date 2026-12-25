@@ -77,11 +77,22 @@ jobs:
         working-directory: frontend
         run: npm run typecheck
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
+
       - name: Install Playwright Chromium
         working-directory: frontend
         run: |
           if node -e "process.exit(require('./package.json').scripts['test:e2e'] ? 0 : 1)"; then
-            npx playwright install --with-deps chromium
+            if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+              npx playwright install --with-deps chromium
+            else
+              npx playwright install-deps chromium
+            fi
           fi
 
       - name: Frontend test
