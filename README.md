@@ -47,8 +47,14 @@ See [Usage](#usage) for the full option list.
 - **`uv`** for Python packaging and dependency management
 - **Ruff** for linting and formatting
 - **Pyright** for static type checking (defaults to `strict`; configurable via `--type-mode`)
-- **pytest** with coverage (branch coverage, 80% fail-under)
+- **pytest** with branch coverage
+- **Dead-code and suppression checks** — `vulture` (Python), `knip` (frontend TS/JS), and in-process `src/` suppression checks (`--fast` and `-q`/`--quiet` modes in `scripts/check.py` and `scripts/fix.py`)
+- **Secret scanning** on pre-commit via `detect-secrets`
+- **Typed config defaults** — `src/<package>/config.py` (`python-dotenv`) for `base`/`desktop`, or `backend/src/<package>_backend/config.py` (`pydantic-settings`) and `frontend/src/env.ts` for `web`/`game`
+- **API contract sync** — FastAPI OpenAPI → TypeScript type generation (`scripts/sync_api_types.py`) for `web` and `game`
 - **Cross-platform runner and check/fix scripts** (`uv run scripts/dev.py`, `uv run scripts/check.py`, `uv run scripts/fix.py`) that work the same on Linux and Windows
+- **Project docs and metadata** — concise `AGENTS.md`, Keep a Changelog `CHANGELOG.md`, and `.reposeed.json` (used by `reposeed check`, `reposeed diff`, and `reposeed update`)
+- **Optional Docker packaging** — single-image multi-stage `Dockerfile` and `.dockerignore` (`--docker`) for `base`, `web`, and `game`
 - **GitHub Actions** workflow at `.github/workflows/ci.yml`
 - **Pre-commit and pre-push hooks** via `pre-commit`
 - **Exact, tested dependency versions** from [`versions.env`](src/reposeed/versions.env), so every
@@ -128,7 +134,8 @@ The new project, without `.git/` and `.venv/`:
 |   `-- fix.py
 |-- src/demo_app/
 |   |-- __init__.py
-|   `-- __main__.py
+|   |-- __main__.py
+|   `-- config.py
 |-- tests/
 |   `-- test_smoke.py
 |-- .editorconfig
@@ -137,6 +144,9 @@ The new project, without `.git/` and `.venv/`:
 |-- .gitignore
 |-- .pre-commit-config.yaml
 |-- .python-version
+|-- .reposeed.json
+|-- AGENTS.md
+|-- CHANGELOG.md
 |-- README.md
 |-- pyproject.toml
 `-- uv.lock
@@ -198,7 +208,8 @@ reposeed --no-input                   # non-interactive alias for --defaults
 reposeed my-app --profile desktop
 reposeed --name custom-name --profile web
 reposeed my-game --profile game --python 3.13 --type-mode standard
-reposeed my-web --profile web --docker
+reposeed my-web --profile web --playwright --docker
+reposeed my-app --dry-run
 reposeed my-app --no-git --no-install-hooks --no-github-actions
 ```
 
@@ -208,21 +219,40 @@ Arguments and options (the same on every OS):
 * `--name`: project name. Defaults to the target directory name.
 * `--python`: Python version for `uv init`. Defaults to `3.12`.
 * `--type-mode`: Pyright type checking mode. Valid values are `off`, `basic`, `standard`, and `strict`. Defaults to `strict`.
+* `--version-format`: initial version format for `CHANGELOG.md` and `pyproject.toml` (`0.0.0` or `0.0`). Defaults to `0.0.0`.
 * `--profile`: scaffold profile: `base`, `desktop`, `web`, or `game`. Defaults to `base`.
 * `--no-git` / `--git`: skip or enable git initialization.
 * `--no-install-hooks` / `--install-hooks`: skip or enable pre-commit and pre-push hook installation.
 * `--no-github-actions` / `--github-actions`: skip or enable GitHub Actions workflow generation.
+* `--playwright` / `--no-playwright`: enable or skip Playwright E2E tests (`web` and `game` profiles; default off for `web`, on for `game`).
 * `--docker` / `--no-docker`: include or skip a multi-stage `Dockerfile` and `.dockerignore` (`base`, `web`, and `game` profiles; default off, unsupported on `desktop`).
 * `--config PATH`: load default options from a JSON config file instead of the user config file.
 * `--no-config`: ignore the default user config file.
 * `--keep-on-error`: keep partial files if scaffolding fails (by default, RepoSeed cleans up files it created on failure).
-* `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths.
+* `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths (mutually exclusive with `--skip-if-exists`).
+* `--skip-if-exists`: scaffold into a non-empty directory without overwriting pre-existing files (mutually exclusive with `--force`).
+* `--dry-run`: preview planned files and commands without modifying disk or running tools.
 * `--defaults`: use default options without interactive prompts.
 * `--no-input`: disable interactive prompts and use default options.
 * `--version`: print the RepoSeed version.
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are
 not accepted.
+
+### Checking and updating generated projects
+
+Generated projects record their scaffold profile, options, and applied version
+pins in `.reposeed.json`:
+
+```bash
+reposeed check [PATH] [--only PATTERN]
+reposeed diff [PATH] [--only PATTERN]
+reposeed update [PATH] [--dry-run] [--only PATTERN] [--allow-dirty]
+```
+
+* `reposeed check`: inspect a generated project for pin and template drift (exits `0` if clean, `1` if drifted, `2` if `.reposeed.json` is missing or invalid).
+* `reposeed diff`: show pin deltas and unified diffs without modifying files.
+* `reposeed update`: apply managed template and pin updates safely; refuses to modify a git repository with uncommitted changes unless `--allow-dirty` is passed.
 
 ### Configuration and environment variables
 
@@ -257,11 +287,17 @@ Values resolve in strict precedence order: **CLI flags > `REPOSEED_*` environmen
 ```text
 .
 |-- src/<package>/
+|   |-- __init__.py
+|   |-- __main__.py
+|   `-- config.py
 |-- tests/
 |-- scripts/
 |   |-- check.py
 |   |-- dev.py
 |   `-- fix.py
+|-- .reposeed.json
+|-- AGENTS.md
+|-- CHANGELOG.md
 `-- pyproject.toml
 ```
 
@@ -272,12 +308,17 @@ Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). Check wit
 ```text
 .
 |-- src/<package>/
+|   |-- __init__.py
 |   |-- __main__.py
+|   |-- config.py
 |   |-- ui/
 |   |-- models/
 |   `-- services/
 |-- tests/
 |-- scripts/
+|-- .reposeed.json
+|-- AGENTS.md
+|-- CHANGELOG.md
 `-- pyproject.toml
 ```
 
@@ -289,13 +330,26 @@ Entrypoint: `uv run scripts/dev.py` (or `uv run python -m <package>`). UI starts
 .
 |-- backend/
 |   |-- src/<package>_backend/
+|   |   |-- __init__.py
+|   |   |-- config.py
+|   |   `-- main.py
 |   |-- tests/
 |   `-- pyproject.toml
 |-- frontend/
 |   |-- src/
+|   |   |-- api/
+|   |   `-- env.ts
+|   |-- knip.json
 |   |-- package.json
 |   `-- vite.config.ts
-`-- scripts/
+|-- scripts/
+|   |-- check.py
+|   |-- dev.py
+|   |-- fix.py
+|   `-- sync_api_types.py
+|-- .reposeed.json
+|-- AGENTS.md
+`-- CHANGELOG.md
 ```
 
 Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; React app in `frontend/src/`.
@@ -306,19 +360,34 @@ Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backen
 .
 |-- backend/
 |   |-- src/<package>_backend/
+|   |   |-- __init__.py
+|   |   |-- config.py
+|   |   `-- main.py
 |   |-- tests/
 |   `-- pyproject.toml
 |-- frontend/
 |   |-- src/
-|   |   `-- game/
+|   |   |-- api/
+|   |   |-- game/
+|   |   `-- env.ts
 |   |-- tests/
+|   |-- knip.json
 |   |-- package.json
 |   |-- playwright.config.ts
 |   `-- vite.config.ts
-`-- scripts/
+|-- scripts/
+|   |-- check.py
+|   |-- dev.py
+|   |-- fix.py
+|   `-- sync_api_types.py
+|-- .reposeed.json
+|-- AGENTS.md
+`-- CHANGELOG.md
 ```
 
 Entrypoints: `uv run scripts/dev.py` starts both servers; FastAPI app in `backend/src/<package>_backend/main.py`; Phaser scene code in `frontend/src/game/`.
+
+Passing `--docker` adds a multi-stage `Dockerfile` and `.dockerignore` at the root for `base`, `web`, and `game`.
 
 ## Keeping it reliable
 
@@ -343,9 +412,10 @@ The full procedure is in [docs/versioning.md](docs/versioning.md).
 Run the tests locally from a checkout:
 
 ```bash
+uv run scripts/check.py                      # full local check (format, lint, typecheck, suppressions, pytest, vulture)
 uv run pytest                                # unit, snapshot and wheel tests
 REPOSEED_E2E_GAME=1 uv run pytest -m e2e     # real scaffolds of every profile
-uv run ruff check . && uv run ruff format --check . && uv run pyright
+REPOSEED_E2E_DOCKER=1 uv run pytest -m e2e -k docker_container_smoke  # Docker build & smoke tests (Linux)
 ```
 
 ## Non-goals
