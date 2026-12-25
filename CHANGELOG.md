@@ -5,6 +5,15 @@ See the README for the current project description and usage.
 
 ## [Unreleased]
 
+### Added
+
+- **`-i` / `--interactive` CLI flag** (mutually exclusive with `--defaults` and `--no-input`) to force all interactive wizard prompts on a TTY, failing with exit code `2` when used without a terminal.
+
+### Changed
+
+- **Interactive wizard with target path or partial flags**: passing a target directory (e.g. `reposeed my-app`) or partial CLI flags on a TTY now keeps the setup wizard active, skipping prompts for explicitly supplied flags unless `-i` / `--interactive` is set.
+- **Early preflight and inline wizard validation**: folder and `uv` checks now run before the first interactive prompt; profile selection runs before project name and validates Node.js immediately (re-prompting on failure); project names are validated inline against the chosen profile with plain interactive guidance (setting `name_from_cwd=False` for custom names and showing `python-project` fallback in the summary); declining git initialization skips the pre-commit hooks prompt and summarizes `Pre-commit: skipped (git disabled)`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
