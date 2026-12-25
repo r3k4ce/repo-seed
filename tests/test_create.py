@@ -2667,3 +2667,141 @@ def test_docker_respects_no_github_actions(tmp_path: Path) -> None:
     assert (project / "Dockerfile").is_file()
     assert (project / ".dockerignore").is_file()
     assert not (project / ".github").exists()
+
+
+def _populate_existing_repo(project: Path, *, depth: int = 2, files_per_dir: int = 2) -> None:
+    """Populate ``project`` with unrelated trees that must never be walked or modified."""
+    trees = ("src", "tests", "docs", ".git/objects", "node_modules", ".venv")
+    for subtree in trees:
+        current = project / subtree
+        for level in range(depth):
+            current = current / f"lvl_{level}"
+            current.mkdir(parents=True, exist_ok=True)
+            for idx in range(files_per_dir):
+                (current / f"existing_{idx}.txt").write_text(
+                    f"{subtree}:{level}:{idx}\n", encoding="utf-8"
+                )
+    hooks = project / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    (hooks / "pre-commit.sample").write_text("# sample\n", encoding="utf-8")
+    (project / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (project / "README.md").write_text("# Existing Repo\n", encoding="utf-8")
+    (project / ".gitignore").write_text("# user rules\n", encoding="utf-8")
+    (project / "LICENSE").write_text("MIT\n", encoding="utf-8")
+
+
+class _HookFailingRunner(FailingRunner):
+    """FailingRunner that creates a git hook file before failing on pre-commit."""
+
+    def run(self, command: Sequence[str], cwd: Path) -> None:
+        if tuple(command[: len(self.fail_on)]) == self.fail_on and "pre-commit" in command:
+            hooks_dir = self.root / ".git" / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            (hooks_dir / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+            (hooks_dir / "pre-push").write_text("#!/bin/sh\n", encoding="utf-8")
+        super().run(command, cwd)
+
+
+@pytest.mark.parametrize(
+    ("profile", "fail_on"),
+    [
+        ("base", ("uv", "init")),
+        ("base", ("uv", "add")),
+        ("web", ("npm", "install")),
+        ("base", ("uv", "run", "pre-commit")),
+        ("web", ("uv", "--project", "backend", "run", "pre-commit")),
+    ],
+    ids=[
+        "init_python",
+        "install_backend",
+        "install_frontend",
+        "install_hooks_single",
+        "install_hooks_split",
+    ],
+)
+def test_rollback_in_prepopulated_repo_at_command_phases(
+    tmp_path: Path, profile: str, fail_on: tuple[str, ...]
+) -> None:
+    project = _project(tmp_path)
+    _populate_existing_repo(project)
+    before = _snapshot_tree(project)
+
+    runner = _HookFailingRunner(
+        project,
+        fail_on=fail_on,
+        error=CommandError(list(fail_on), 1),
+        create_before_fail=True,
+    )
+    with pytest.raises(ScaffoldError) as info:
+        create(
+            replace(BASE, profile=profile, skip_if_exists=True),
+            runner,
+            project,
+            tmp_path / "home",
+        )
+
+    assert isinstance(info.value.cause, CommandError)
+    assert info.value.cleanup_status == "cleaned"
+    assert not (project / MARKER_NAME).exists()
+    assert _snapshot_tree(project) == before
+
+
+def test_rollback_in_prepopulated_repo_on_write_files_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path)
+    _populate_existing_repo(project)
+    before = _snapshot_tree(project)
+
+    real_write = reposeed.create.write_file
+    calls = 0
+
+    def flaky_write(path: Path, text: str, *, root: Path | None = None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise OSError("disk full")
+        real_write(path, text, root=root)
+
+    monkeypatch.setattr(reposeed.create, "write_file", flaky_write)
+    with pytest.raises(ScaffoldError) as info:
+        create(
+            replace(BASE, skip_if_exists=True),
+            FakeRunner(project),
+            project,
+            tmp_path / "home",
+        )
+
+    assert isinstance(info.value.cause, OSError)
+    assert info.value.cleanup_status == "cleaned"
+    assert not (project / MARKER_NAME).exists()
+    assert _snapshot_tree(project) == before
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_in_place_create_scandir_count_constant_as_preexisting_repo_grows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    real_scandir = os.scandir
+
+    def run_and_measure(name: str, *, depth: int, files_per_dir: int) -> tuple[int, list[Path]]:
+        project = tmp_path / name
+        project.mkdir()
+        _populate_existing_repo(project, depth=depth, files_per_dir=files_per_dir)
+        scanned: list[Path] = []
+
+        def tracking_scandir(path: str | os.PathLike[str] = ".") -> object:
+            scanned.append(Path(path))
+            return real_scandir(os.fspath(path))
+
+        monkeypatch.setattr(reposeed.rollback.os, "scandir", tracking_scandir)
+        _create(replace(BASE, profile=profile, skip_if_exists=True), project)
+        return len(scanned), [p.relative_to(project) for p in scanned]
+
+    small_count, small_paths = run_and_measure("small", depth=2, files_per_dir=2)
+    large_count, large_paths = run_and_measure("large", depth=6, files_per_dir=15)
+
+    assert small_count == large_count
+    forbidden = {"src", "tests", "docs", "objects", "node_modules", ".venv"}
+    for rel in (*small_paths, *large_paths):
+        assert not (set(rel.parts) & forbidden), f"Unexpectedly scanned {rel}"

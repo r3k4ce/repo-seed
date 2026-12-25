@@ -1,8 +1,13 @@
 import json
+import os
+import tracemalloc
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 import pytest
 
+import reposeed.rollback
 from reposeed.cli import Options
 from reposeed.create import create
 from reposeed.rollback import (
@@ -249,3 +254,230 @@ def test_create_force_preserves_outside_file_on_symlink_marker_entry(tmp_path: P
 
     assert sentinel.read_text(encoding="utf-8") == "do not delete\n"
     assert not (target / "legit.txt").exists()
+
+
+def test_scoped_tracker_lazy_is_preexisting_and_backup_caches_state(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    readme = root / "README.md"
+    readme.write_text("# Original\n", encoding="utf-8")
+    existing_mod = root / "src" / "existing_pkg" / "mod.py"
+    existing_mod.parent.mkdir(parents=True)
+    existing_mod.write_text("value = 1\n", encoding="utf-8")
+    hooks = root / ".git" / "hooks"
+    hooks.mkdir(parents=True)
+    (hooks / "pre-commit.sample").write_text("# sample\n", encoding="utf-8")
+
+    tracker = RollbackTracker(root, watch_scopes=("", "backend", "frontend", ".git/hooks"))
+    tracker.start()
+
+    assert tracker.is_preexisting(readme) is True
+    assert tracker.is_preexisting(existing_mod) is True
+    new_init = root / "src" / "demo_app" / "__init__.py"
+    assert tracker.is_preexisting(new_init) is False
+    assert tracker.is_preexisting(root / "pyproject.toml") is False
+    assert tracker.is_preexisting(tmp_path / "outside.txt") is False
+
+    tracker.backup(existing_mod)
+    existing_mod.write_text("value = 2\n", encoding="utf-8")
+    new_init.parent.mkdir(parents=True)
+    new_init.write_text("x = 1\n", encoding="utf-8")
+
+    # Initial pre-existence state remains cached after disk mutations.
+    assert tracker.is_preexisting(existing_mod) is True
+    assert tracker.is_preexisting(new_init) is False
+
+    tracker.restore_backups()
+    assert existing_mod.read_text(encoding="utf-8") == "value = 1\n"
+
+
+def test_scoped_tracker_register_path_prunes_preserves_and_guards_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_sentinel = outside / "sentinel.txt"
+    outside_sentinel.write_text("keep outside\n", encoding="utf-8")
+
+    (root / ".github").mkdir()
+    (root / ".github" / "ISSUE_TEMPLATE.md").write_text("issue\n", encoding="utf-8")
+    (root / "src" / "existing").mkdir(parents=True)
+    (root / "src" / "existing" / "keep.py").write_text("keep = True\n", encoding="utf-8")
+    _symlink_or_skip(root / "escape", outside, target_is_directory=True)
+
+    tracker = RollbackTracker(root, watch_scopes=("", ".git/hooks"))
+    writes = 0
+    real_write = tracker._write_marker
+
+    def counting_write(created: Sequence[str]) -> None:
+        nonlocal writes
+        writes += 1
+        real_write(created)
+
+    monkeypatch.setattr(tracker, "_write_marker", counting_write)
+    tracker.start()
+    assert writes == 1
+
+    # No changes yet: sync() should not rewrite the marker.
+    tracker.sync()
+    assert writes == 1
+
+    # Register a new top-level dir, a new subdir in a pre-existing dir, and a new leaf file.
+    tracker.register_path(root / "scripts" / "check.py")
+    tracker.register_path(root / "scripts" / "fix.py")
+    (root / "scripts").mkdir()
+    (root / "scripts" / "check.py").write_text("pass\n", encoding="utf-8")
+    (root / "scripts" / "fix.py").write_text("pass\n", encoding="utf-8")
+
+    tracker.register_path(root / ".github" / "workflows" / "ci.yml")
+    (root / ".github" / "workflows").mkdir()
+    (root / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+
+    tracker.register_path(root / "src" / "existing" / "added.py")
+    (root / "src" / "existing" / "added.py").write_text("added = True\n", encoding="utf-8")
+
+    # Path traversing a symlink ancestor must not be registered.
+    tracker.register_path(root / "escape" / "sentinel.txt")
+
+    tracker.sync()
+    assert writes == 2
+    recorded = json.loads((root / MARKER_NAME).read_text(encoding="utf-8"))["created"]
+    assert recorded == ["scripts", ".github/workflows", "src/existing/added.py"]
+
+    # Idempotent sync: no new paths means no rewrite.
+    tracker.sync()
+    assert writes == 2
+
+    assert tracker.rollback() is True
+    assert not (root / "scripts").exists()
+    assert not (root / ".github" / "workflows").exists()
+    assert not (root / "src" / "existing" / "added.py").exists()
+    assert (root / ".github" / "ISSUE_TEMPLATE.md").read_text(encoding="utf-8") == "issue\n"
+    assert (root / "src" / "existing" / "keep.py").read_text(encoding="utf-8") == "keep = True\n"
+    assert outside_sentinel.read_text(encoding="utf-8") == "keep outside\n"
+
+
+def test_scoped_tracker_discovers_git_hooks_for_existing_and_new_hooks_dir(
+    tmp_path: Path,
+) -> None:
+    # Case 1: .git/hooks already exists with a sample hook.
+    repo_existing = tmp_path / "repo_existing"
+    hooks_dir = repo_existing / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    sample = hooks_dir / "pre-commit.sample"
+    sample.write_text("# sample\n", encoding="utf-8")
+
+    tracker_a = RollbackTracker(repo_existing, watch_scopes=("", ".git/hooks"))
+    tracker_a.start()
+    (hooks_dir / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+    (hooks_dir / "pre-push").write_text("#!/bin/sh\n", encoding="utf-8")
+    assert tracker_a.rollback() is True
+    assert sample.read_text(encoding="utf-8") == "# sample\n"
+    assert not (hooks_dir / "pre-commit").exists()
+    assert not (hooks_dir / "pre-push").exists()
+
+    # Case 2: .git exists without a hooks/ directory, and pre-commit creates .git/hooks/.
+    repo_new_hooks = tmp_path / "repo_new_hooks"
+    git_dir = repo_new_hooks / ".git"
+    git_dir.mkdir(parents=True)
+    head = git_dir / "HEAD"
+    head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    tracker_b = RollbackTracker(repo_new_hooks, watch_scopes=("", ".git/hooks"))
+    tracker_b.start()
+    created_hooks = git_dir / "hooks"
+    created_hooks.mkdir()
+    (created_hooks / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+    assert tracker_b.rollback() is True
+    assert head.read_text(encoding="utf-8") == "ref: refs/heads/main\n"
+    assert not created_hooks.exists()
+
+
+class _CountingScandir:
+    """Wrapper around ``os.scandir`` iterator that counts yielded entries."""
+
+    def __init__(
+        self,
+        inner: AbstractContextManager[Iterator[os.DirEntry[str]]],
+        counter: dict[str, int],
+    ) -> None:
+        self._cm = inner
+        self._inner: Iterator[os.DirEntry[str]] | None = None
+        self._counter = counter
+
+    def __enter__(self) -> "_CountingScandir":
+        self._inner = self._cm.__enter__()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self._cm.__exit__(None, None, None)
+
+    def __iter__(self) -> Iterator[os.DirEntry[str]]:
+        return self
+
+    def __next__(self) -> os.DirEntry[str]:
+        assert self._inner is not None
+        item = next(self._inner)
+        self._counter["entries"] += 1
+        return item
+
+
+def _populate_unrelated_trees(root: Path, *, dirs_per_tree: int, files_per_dir: int) -> None:
+    trees = ("src", "tests", "docs", ".git/objects", "node_modules", ".venv")
+    for tree in trees:
+        for d in range(dirs_per_tree):
+            subdir = root / tree / f"pkg_{d}"
+            subdir.mkdir(parents=True, exist_ok=True)
+            for f in range(files_per_dir):
+                (subdir / f"file_{f}.txt").write_bytes(b"x")
+    hooks = root / ".git" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    (hooks / "pre-commit.sample").write_bytes(b"sample")
+    (root / "README.md").write_bytes(b"readme\n")
+    (root / ".gitignore").write_bytes(b"*.log\n")
+
+
+def test_scoped_tracker_does_not_walk_unrelated_trees_and_stays_under_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "large_repo"
+    root.mkdir()
+    # 6 trees * 20 dirs * 84 files = 10,080 pre-existing files.
+    _populate_unrelated_trees(root, dirs_per_tree=20, files_per_dir=84)
+
+    real_scandir = os.scandir
+    counter = {"calls": 0, "entries": 0}
+    scanned_paths: list[str] = []
+
+    def counting_scandir(path: str | os.PathLike[str] = ".") -> _CountingScandir:
+        counter["calls"] += 1
+        scanned_paths.append(os.fspath(path))
+        return _CountingScandir(real_scandir(os.fspath(path)), counter)
+
+    monkeypatch.setattr(reposeed.rollback.os, "scandir", counting_scandir)
+
+    tracemalloc.start()
+    try:
+        tracker = RollbackTracker(root, watch_scopes=("", "backend", "frontend", ".git/hooks"))
+        tracker.start()
+        tracker.backup(root / "README.md")
+        tracker.backup(root / ".gitignore")
+        tracker.register_path(root / "src" / "demo_app" / "__init__.py")
+        tracker.sync()
+        tracker.sync()
+        tracker.sync()
+        tracker.register_path(root / ".github" / "workflows" / "ci.yml")
+        tracker.register_path(root / ".reposeed.json")
+        tracker.sync()
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert counter["entries"] < 200
+    assert peak_bytes < 100 * 1024
+    forbidden = {"src", "tests", "docs", "objects", "node_modules", ".venv"}
+    for scanned in scanned_paths:
+        rel_parts = set(Path(scanned).relative_to(root).parts)
+        assert not (rel_parts & forbidden), f"Unexpectedly walked {scanned}"
