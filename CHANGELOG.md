@@ -13,6 +13,14 @@ See the README for the current project description and usage.
 - **Actionable append-mode diffs**: `reposeed diff` now renders a unified diff between recorded and expected append blocks (or the expected template block when no block delta exists) for modified `append`-mode files (`pyproject.toml`, `.gitignore`).
 - **Strict `--only` filter validation**: `reposeed check`, `reposeed diff`, and `reposeed update` exit with status `2` when any `--only` pattern matches zero active files.
 - **Python dependency pin sync**: `reposeed update` synchronizes changed `uv_adds` pins via `uv add` before refreshing `.reposeed.json` (keeping `.reposeed.json` unchanged if `uv add` fails or conflicts remain), with `--no-sync-deps` to opt out and keep recorded `uv_adds` pins unchanged.
+- **Option overrides and interactive reconfiguration in `reposeed update`**: added `--python`, `--type-mode`, `--version-format`, `--github-actions`/`--no-github-actions`, `--playwright`/`--no-playwright`, and `--reconfigure`/`-i` flags to evolve mutable post-scaffold options, preview option/file deltas in `--dry-run`, safely delete unmodified deactivated conditional files (flagging locally edited ones as conflicts with symlink-safe containment), print dependency sync reminders when pins change, and persist updated options to `.reposeed.json`.
+- **`reposeed link [PATH]` subcommand** to adopt existing repositories by auto-detecting profile and options (using only the Python 3.10 standard library), supporting explicit flag overrides, interactive TTY confirmation/editing, `--dry-run` preview, and `--force` overwrite protection when writing `.reposeed.json`.
+- **`-i` / `--interactive` CLI flag** (mutually exclusive with `--defaults` and `--no-input`) to force all interactive wizard prompts on a TTY, failing with exit code `2` when used without a terminal.
+
+### Changed
+
+- **Interactive wizard with target path or partial flags**: passing a target directory (e.g. `reposeed my-app`) or partial CLI flags on a TTY now keeps the setup wizard active, skipping prompts for explicitly supplied flags unless `-i` / `--interactive` is set.
+- **Early preflight and inline wizard validation**: folder and `uv` checks now run before the first interactive prompt; profile selection runs before project name and validates Node.js immediately (re-prompting on failure); project names are validated inline against the chosen profile with plain interactive guidance (setting `name_from_cwd=False` for custom names and showing `python-project` fallback in the summary); declining git initialization skips the pre-commit hooks prompt and summarizes `Pre-commit: skipped (git disabled)`.
 
 ## [0.2.0] - 2026-12-25
 

@@ -20,7 +20,7 @@ from reposeed.metadata import (
     read_contained_bytes,
     sha256_text,
 )
-from reposeed.profiles import PROFILES, FileSpec, Profile, active_files
+from reposeed.profiles import PROFILES, FileSpec, active_files
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
 
@@ -75,7 +75,8 @@ def _normalize_pattern(pattern: str) -> str:
     return cleaned.rstrip("/")
 
 
-def _matches_only(rel_path: str, patterns: Sequence[str]) -> bool:
+def matches_only(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Return True if ``rel_path`` matches any ``--only`` pattern (or if none were given)."""
     if not patterns:
         return True
     for raw in patterns:
@@ -191,9 +192,9 @@ def _validate_only_patterns(
     skipped_starter_paths: Sequence[str],
 ) -> None:
     for raw in only:
-        if any(_matches_only(path, (raw,)) for path in eligible_paths):
+        if any(matches_only(path, (raw,)) for path in eligible_paths):
             continue
-        if any(_matches_only(path, (raw,)) for path in skipped_starter_paths):
+        if any(matches_only(path, (raw,)) for path in skipped_starter_paths):
             raise FilterError(
                 f"--only pattern '{raw}' matched only starter file(s); "
                 "pass --force to include starter files."
@@ -215,17 +216,21 @@ def _compute_pin_deltas(
 
 
 def _partition_active_specs(
-    profile: Profile,
-    options: Options,
-    context: Mapping[str, str],
+    active_specs: Sequence[tuple[FileSpec, str]],
     *,
     allow_starter: bool,
+    root_real: Path,
+    recorded_active_paths: set[str] | None = None,
 ) -> tuple[list[tuple[FileSpec, str]], list[str]]:
     eligible: list[tuple[FileSpec, str]] = []
     skipped_starter: list[str] = []
-    for spec in active_files(profile, options):
-        rel_path = render(spec.dest, context, source=spec.dest)
-        if spec.ownership == "starter" and not allow_starter:
+    for spec, rel_path in active_specs:
+        newly_activated = (
+            recorded_active_paths is not None
+            and rel_path not in recorded_active_paths
+            and read_contained_bytes(root_real, rel_path) is None
+        )
+        if spec.ownership == "starter" and not (allow_starter or newly_activated):
             skipped_starter.append(rel_path)
             continue
         eligible.append((spec, rel_path))
@@ -236,13 +241,14 @@ def inspect_repo(
     root: Path,
     *,
     only: Sequence[str] = (),
+    target_options: Options | None = None,
     include_starter: bool = False,
 ) -> CheckReport:
     """Inspect ``root`` for pin and template drift without modifying any files."""
     metadata = load_metadata(root)
     root_real = root.resolve(strict=True)
     profile = PROFILES[metadata.profile]
-    options = metadata.options
+    options = metadata.options if target_options is None else target_options
     current_versions = bundled_versions()
 
     pin_deltas = (
@@ -253,20 +259,38 @@ def inspect_repo(
 
     context = build_context(profile, options, current_versions)
     recorded_versions = {**current_versions, **metadata.versions}
-    recorded_context = build_context(profile, options, recorded_versions)
+    recorded_context = build_context(profile, metadata.options, recorded_versions)
+
+    active_specs = [
+        (spec, render(spec.dest, context, source=spec.dest))
+        for spec in active_files(profile, options)
+    ]
+    recorded_active_paths: set[str] | None = None
+    deactivated_paths: list[str] = []
+    if target_options is not None:
+        recorded_active_paths = {
+            render(spec.dest, recorded_context, source=spec.dest)
+            for spec in active_files(profile, metadata.options)
+        }
+        current_active_paths = {rel_path for _, rel_path in active_specs}
+        deactivated_paths = sorted(recorded_active_paths - current_active_paths)
 
     eligible, skipped_starter = _partition_active_specs(
-        profile,
-        options,
-        context,
+        active_specs,
         allow_starter=bool(only) and include_starter,
+        root_real=root_real,
+        recorded_active_paths=recorded_active_paths,
     )
     if only:
-        _validate_only_patterns(only, [path for _, path in eligible], skipped_starter)
+        _validate_only_patterns(
+            only,
+            [*(path for _, path in eligible), *deactivated_paths],
+            skipped_starter,
+        )
 
     file_drifts: list[FileDrift] = []
     for spec, rel_path in eligible:
-        if not _matches_only(rel_path, only):
+        if not matches_only(rel_path, only):
             continue
         template_text = read_template(spec.template)
         rendered = render(template_text, context, source=spec.template)

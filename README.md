@@ -97,7 +97,7 @@ uv run scripts/check.py
 ```
 
 You can also create an empty folder yourself, `cd` into it, and run `reposeed` with no arguments.
-In an interactive terminal with no flags, `reposeed` walks you through choosing a project name, profile, Python version, Pyright mode, and optional toggles (press Enter to accept any shown default). Pass `--defaults` or `--no-input`—or any explicit flag—for non-interactive and scripted runs, which default to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
+In an interactive terminal, `reposeed` (including `reposeed my-app` with `my-app` pre-filled, or with partial flags) opens the setup wizard to walk you through choosing a profile, project name, Python version, Pyright mode, and optional toggles (press Enter to accept any shown default). Any flags you already supplied on the command line are skipped in the wizard unless you pass `-i` / `--interactive`. Pass `--defaults` or `--no-input` for non-interactive and scripted runs, which default to the `base` profile. See [Profiles](#profiles) for the available profiles and [Usage](#usage) for options.
 
 ## Demo
 
@@ -204,17 +204,20 @@ and `~/.local/share/reposeed`. On Windows, delete
 Run `reposeed` with a target folder path, or with no path inside an empty folder:
 
 ```bash
-reposeed my-app
-reposeed                              # interactive setup wizard in a terminal
-reposeed --defaults                   # non-interactive with default options
-reposeed --no-input                   # non-interactive alias for --defaults
-reposeed my-app --profile desktop
-reposeed --name custom-name --profile web
-reposeed my-game --profile game --python 3.13 --type-mode standard
-reposeed my-web --profile web --playwright --docker
-reposeed my-app --dry-run
-reposeed my-app --no-git --no-install-hooks --no-github-actions
+reposeed my-app                       # interactive wizard with my-app pre-filled
+reposeed                              # interactive setup wizard in the current directory
+reposeed my-app --defaults            # non-interactive with default options
+reposeed my-app --no-input            # non-interactive alias for --defaults
+reposeed my-app --profile desktop     # skips the profile prompt, asks remaining options
+reposeed my-app --profile web -i      # forces all prompts with web and my-app pre-filled
+reposeed --name custom-name --profile web --defaults
+reposeed my-game --profile game --python 3.13 --type-mode standard --defaults
+reposeed my-web --profile web --playwright --docker --defaults
+reposeed my-app --dry-run --defaults
+reposeed my-app --no-git --no-install-hooks --no-github-actions --defaults
 ```
+
+When run in an interactive terminal, `reposeed` prompts for any option not explicitly supplied on the command line (skipping prompts once all options for the chosen profile are provided). Pass `-i` / `--interactive` to force all prompts, or `--defaults` / `--no-input` to skip the wizard. Non-TTY and piped runs skip prompts automatically (and fail with exit code `2` if `-i` / `--interactive` is passed).
 
 Arguments and options (the same on every OS):
 
@@ -235,8 +238,9 @@ Arguments and options (the same on every OS):
 * `--force`: clean up leftover scaffold files from an incomplete run and overwrite existing project paths (mutually exclusive with `--skip-if-exists`).
 * `--skip-if-exists`: scaffold into a non-empty directory without overwriting pre-existing files (mutually exclusive with `--force`).
 * `--dry-run`: preview planned files and commands without modifying disk or running tools.
-* `--defaults`: use default options without interactive prompts.
-* `--no-input`: disable interactive prompts and use default options.
+* `--defaults`: use default options without interactive prompts (mutually exclusive with `--no-input` and `-i`/`--interactive`).
+* `--no-input`: disable interactive prompts and use default options (mutually exclusive with `--defaults` and `-i`/`--interactive`).
+* `-i` / `--interactive`: force the interactive setup wizard for all options; requires a terminal (mutually exclusive with `--defaults` and `--no-input`).
 * `--version`: print the RepoSeed version.
 
 `reposeed --help` lists them. PowerShell-style options such as `-Profile` are
@@ -281,7 +285,7 @@ Project-specific fields (`name`, `target`, `force`, `dry_run`, `keep_on_error`) 
 
 Options can also be set via environment variables: `REPOSEED_PROFILE`, `REPOSEED_PYTHON`, `REPOSEED_TYPE_MODE`, `REPOSEED_NO_GIT`, `REPOSEED_NO_INSTALL_HOOKS`, and `REPOSEED_NO_GITHUB_ACTIONS` (booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`).
 
-Values resolve in strict precedence order: **CLI flags > `REPOSEED_*` environment variables > config file (`--config PATH` or user config, unless `--no-config` is set) > built-in defaults**. When running bare `reposeed` in an interactive terminal, prompts are pre-filled with the resolved defaults.
+Values resolve in strict precedence order: **CLI flags > `REPOSEED_*` environment variables > config file (`--config PATH` or user config, unless `--no-config` is set) > built-in defaults**. When running `reposeed` in an interactive terminal, prompts are pre-filled with the resolved defaults (and explicitly passed CLI flags skip their prompts unless `-i` / `--interactive` is set).
 
 ## Profile structures
 

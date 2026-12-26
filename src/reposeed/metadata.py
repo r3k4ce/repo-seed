@@ -18,6 +18,9 @@ from reposeed._paths import (
 from reposeed._paths import (
     read_contained_bytes as read_contained_bytes,
 )
+from reposeed._paths import (
+    validate_contained_path,
+)
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
 from reposeed.profiles import PROFILES, Profile, active_files, uses_playwright
 from reposeed.render import normalize_lf, read_template, render, write_file
@@ -33,6 +36,20 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class MetadataError(ValueError):
     """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
+
+
+def delete_contained_file(root_real: Path, rel_path: str | Path) -> bool:
+    """Delete ``rel_path`` under ``root_real`` only if it is a contained regular file.
+
+    Returns ``True`` if the file was deleted, or ``False`` if it does not exist.
+    Raises ``UnsafePathError`` if any relative path component is a symlink or if
+    the resolved path escapes ``root_real``.
+    """
+    resolved = validate_contained_path(root_real, rel_path)
+    if resolved is None:
+        return False
+    resolved.unlink()
+    return True
 
 
 @dataclass(frozen=True)
