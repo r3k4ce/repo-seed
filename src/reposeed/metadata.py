@@ -5,7 +5,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -101,6 +101,30 @@ class Metadata:
     profile: str
     options: Options
     versions: dict[str, str]
+    exclude: tuple[str, ...] = ()
+
+
+def normalize_pattern(pattern: str) -> str:
+    """Normalize a managed-file filter or exclusion pattern to POSIX relative form."""
+    cleaned = pattern.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def normalize_exclude_patterns(
+    patterns: Sequence[str], *, source: str = METADATA_FILE
+) -> tuple[str, ...]:
+    """Normalize, validate, and deduplicate exclusion patterns."""
+    seen: dict[str, None] = {}
+    for item in patterns:
+        cleaned = normalize_pattern(item)
+        if not cleaned:
+            raise MetadataError(f"{source}: 'exclude' entries must be non-empty strings.")
+        if ".." in cleaned.split("/"):
+            raise MetadataError(f"{source}: 'exclude' pattern '{item}' must not contain '..'.")
+        seen[cleaned] = None
+    return tuple(seen)
 
 
 def profile_versions(
@@ -135,14 +159,22 @@ def profile_versions(
     return applied
 
 
-def build_metadata(profile: Profile, options: Options, versions: Mapping[str, str]) -> Metadata:
+def build_metadata(
+    profile: Profile,
+    options: Options,
+    versions: Mapping[str, str],
+    *,
+    exclude: Sequence[str] | None = None,
+) -> Metadata:
     """Construct the metadata object for a scaffolded repository."""
+    raw_exclude = options.exclude if exclude is None else exclude
     return Metadata(
         schema_version=SCHEMA_VERSION,
         reposeed_version=__version__,
         profile=profile.name,
         options=options,
         versions=profile_versions(profile, options, versions),
+        exclude=normalize_exclude_patterns(raw_exclude),
     )
 
 
@@ -168,14 +200,21 @@ def format_metadata(metadata: Metadata) -> str:
         "options": options_payload,
         "versions": dict(sorted(metadata.versions.items())),
     }
+    if metadata.exclude:
+        payload["exclude"] = list(metadata.exclude)
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
 def write_metadata(
-    root: Path, profile: Profile, options: Options, versions: Mapping[str, str]
+    root: Path,
+    profile: Profile,
+    options: Options,
+    versions: Mapping[str, str],
+    *,
+    exclude: Sequence[str] | None = None,
 ) -> None:
     """Write ``.reposeed.json`` at ``root`` using normalized UTF-8 LF output."""
-    metadata = build_metadata(profile, options, versions)
+    metadata = build_metadata(profile, options, versions, exclude=exclude)
     write_file(root / METADATA_FILE, format_metadata(metadata), root=root)
 
 
@@ -248,6 +287,21 @@ def _parse_versions(raw: object) -> dict[str, str]:
     return versions
 
 
+def _parse_exclude(data: Mapping[str, object]) -> tuple[str, ...]:
+    if "exclude" not in data:
+        return ()
+    raw = data["exclude"]
+    if not isinstance(raw, list):
+        raise MetadataError(f"{METADATA_FILE}: 'exclude' must be a list of non-empty strings.")
+    raw_list = cast(list[object], raw)
+    strings: list[str] = []
+    for item in raw_list:
+        if not isinstance(item, str):
+            raise MetadataError(f"{METADATA_FILE}: 'exclude' entries must be non-empty strings.")
+        strings.append(item)
+    return normalize_exclude_patterns(strings)
+
+
 def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
     if key not in mapping:
         return None
@@ -314,4 +368,5 @@ def load_metadata(root: Path) -> Metadata:
         profile=profile_name,
         options=options,
         versions=_parse_versions(data.get("versions")),
+        exclude=_parse_exclude(data),
     )

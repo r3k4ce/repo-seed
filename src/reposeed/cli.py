@@ -47,6 +47,7 @@ class Options:
     version_format: str = DEFAULT_VERSION_FORMAT
     skip_if_exists: bool = False
     docker: bool | None = None
+    exclude: tuple[str, ...] = ()
 
 
 def _help_epilog() -> str:
@@ -218,6 +219,16 @@ def _parser() -> argparse.ArgumentParser:
         help="Disable interactive prompts and use default options.",
     )
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Record managed paths, directory prefixes, or globs to exclude from future "
+            "check, diff, and update runs (repeatable)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview planned files and commands without modifying disk or running tools.",
@@ -267,6 +278,16 @@ def _options_from_namespace(
         candidate = Path(raw_config)
         config_path = candidate if candidate.is_absolute() else cwd / candidate
 
+    raw_exclude: list[str] = namespace.exclude
+    exclude: tuple[str, ...] = ()
+    if raw_exclude:
+        from reposeed.metadata import MetadataError, normalize_exclude_patterns
+
+        try:
+            exclude = normalize_exclude_patterns(raw_exclude, source="--exclude")
+        except MetadataError as error:
+            raise ConfigError(str(error)) from error
+
     defaults = resolve_defaults(
         config_path=config_path,
         no_config=bool(namespace.no_config),
@@ -294,6 +315,7 @@ def _options_from_namespace(
         version_format=version_format if version_format is not None else DEFAULT_VERSION_FORMAT,
         skip_if_exists=bool(namespace.skip_if_exists),
         docker=namespace.docker,
+        exclude=exclude,
     )
 
 
@@ -319,6 +341,7 @@ def _should_prompt(namespace: argparse.Namespace) -> bool:
             namespace.force,
             namespace.skip_if_exists,
             namespace.dry_run,
+            bool(namespace.exclude),
         )
     )
 
@@ -427,6 +450,15 @@ def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
             "Limit inspection to matching managed paths, directory prefixes, or globs (repeatable)."
         ),
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Skip matching managed paths, directory prefixes, or globs for this run (repeatable)."
+        ),
+    )
     return parser
 
 
@@ -440,6 +472,7 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         namespace = _inspect_parser(command, description).parse_args(args)
         target: Path = namespace.path
         only: list[str] = namespace.only
+        exclude: list[str] = namespace.exclude
     except KeyboardInterrupt:
         return 130
 
@@ -448,8 +481,8 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
 
     try:
         if command == "check":
-            return run_check(target, only=only)
-        return run_diff(target, only=only)
+            return run_check(target, only=only, exclude=exclude)
+        return run_diff(target, only=only, exclude=exclude)
     except MetadataError as error:
         return _fail(2, error)
     except (VersionsError, TemplateError, OSError) as error:
@@ -487,6 +520,20 @@ def _update_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Skip matching managed paths, directory prefixes, or globs during update (repeatable)."
+        ),
+    )
+    parser.add_argument(
+        "--save-exclude",
+        action="store_true",
+        help="Merge CLI --exclude patterns into .reposeed.json when applying the update.",
+    )
+    parser.add_argument(
         "--allow-dirty",
         action="store_true",
         help="Allow updating a git repository with uncommitted changes.",
@@ -500,15 +547,26 @@ def _run_update(args: Sequence[str]) -> int:
         target: Path = namespace.path
         dry_run = bool(namespace.dry_run)
         only: list[str] = namespace.only
+        exclude: list[str] = namespace.exclude
+        save_exclude = bool(namespace.save_exclude)
         allow_dirty = bool(namespace.allow_dirty)
     except KeyboardInterrupt:
         return 130
 
     from reposeed.metadata import MetadataError
-    from reposeed.update import UpdateError, run_update
+    from reposeed.update import UpdateError, UpdateOptions, run_update
 
     try:
-        return run_update(target, only=only, dry_run=dry_run, allow_dirty=allow_dirty)
+        return run_update(
+            target,
+            UpdateOptions(
+                only=tuple(only),
+                exclude=tuple(exclude),
+                save_exclude=save_exclude,
+                dry_run=dry_run,
+                allow_dirty=allow_dirty,
+            ),
+        )
     except MetadataError as error:
         return _fail(2, error)
     except (UpdateError, VersionsError, TemplateError, OSError) as error:

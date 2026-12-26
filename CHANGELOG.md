@@ -5,6 +5,10 @@ See the README for the current project description and usage.
 
 ## [Unreleased]
 
+### Added
+
+- **Persistent exclude patterns**: Optional `exclude` list in `.reposeed.json` (omitted when empty) plus repeatable `--exclude PATTERN` flags on `reposeed`, `reposeed check`, `reposeed diff`, and `reposeed update`, and `--save-exclude` on `reposeed update` to persist CLI exclusions while refreshing metadata pins and version.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

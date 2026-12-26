@@ -8,9 +8,14 @@ from pathlib import Path
 from typing import Literal
 
 import reposeed.check
-from reposeed.check import CheckReport, FileDrift
+from reposeed.check import CheckReport, FileDrift, format_excluded_lines
 from reposeed.create import build_context
-from reposeed.metadata import METADATA_FILE, Metadata, write_metadata
+from reposeed.metadata import (
+    METADATA_FILE,
+    Metadata,
+    normalize_exclude_patterns,
+    write_metadata,
+)
 from reposeed.profiles import (
     PROFILES,
     FileSpec,
@@ -40,6 +45,17 @@ class FileAction:
 
 
 @dataclass(frozen=True)
+class UpdateOptions:
+    """Options controlling ``reposeed update`` execution."""
+
+    only: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    save_exclude: bool = False
+    dry_run: bool = False
+    allow_dirty: bool = False
+
+
+@dataclass(frozen=True)
 class UpdatePlan:
     """Complete plan computed for ``reposeed update``."""
 
@@ -47,6 +63,9 @@ class UpdatePlan:
     actions: tuple[FileAction, ...]
     refresh_metadata: bool
     partial: bool
+    persisted_exclude: tuple[str, ...] = ()
+    added_exclude: tuple[str, ...] = ()
+    partial_flags: tuple[str, ...] = ()
 
     @property
     def conflicts(self) -> tuple[FileAction, ...]:
@@ -192,9 +211,31 @@ def _plan_file_action(
     )
 
 
-def plan_update(root: Path, *, only: Sequence[str] = ()) -> UpdatePlan:
+def _resolve_persisted_exclude(
+    existing: tuple[str, ...],
+    cli_exclude: Sequence[str],
+    *,
+    save_exclude: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if not save_exclude or not cli_exclude:
+        return existing, ()
+    normalized_cli = normalize_exclude_patterns(cli_exclude, source="--exclude")
+    merged = normalize_exclude_patterns((*existing, *normalized_cli), source="--exclude")
+    added = tuple(pattern for pattern in merged if pattern not in existing)
+    return merged, added
+
+
+def plan_update(
+    root: Path,
+    *,
+    only: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    save_exclude: bool = False,
+) -> UpdatePlan:
     """Compute planned file updates, conflicts, and metadata refresh for ``root``."""
-    report = reposeed.check.inspect_repo(root, only=only)
+    if save_exclude and exclude:
+        normalize_exclude_patterns(exclude, source="--exclude")
+    report = reposeed.check.inspect_repo(root, only=only, exclude=exclude)
     metadata = report.metadata
     profile = PROFILES[metadata.profile]
     current_versions = reposeed.check.bundled_versions()
@@ -207,10 +248,18 @@ def plan_update(root: Path, *, only: Sequence[str] = ()) -> UpdatePlan:
     actions = tuple(
         _plan_file_action(drift, specs_by_path, recorded_context) for drift in report.file_drifts
     )
+    persisted_exclude, added_exclude = _resolve_persisted_exclude(
+        metadata.exclude, exclude, save_exclude=save_exclude
+    )
     has_conflicts = any(action.kind == "conflict" for action in actions)
-    partial = bool(only)
+    partial_flags: list[str] = []
+    if only:
+        partial_flags.append("--only")
+    if exclude and not save_exclude:
+        partial_flags.append("--exclude")
+    partial = bool(partial_flags)
     metadata_changed = bool(
-        report.pin_deltas or metadata.reposeed_version != report.current_version
+        report.pin_deltas or metadata.reposeed_version != report.current_version or added_exclude
     )
     refresh_metadata = not partial and not has_conflicts and metadata_changed
     return UpdatePlan(
@@ -218,6 +267,9 @@ def plan_update(root: Path, *, only: Sequence[str] = ()) -> UpdatePlan:
         actions=actions,
         refresh_metadata=refresh_metadata,
         partial=partial,
+        persisted_exclude=persisted_exclude,
+        added_exclude=added_exclude,
+        partial_flags=tuple(partial_flags),
     )
 
 
@@ -235,7 +287,13 @@ def apply_update(root: Path, plan: UpdatePlan) -> None:
     if plan.refresh_metadata:
         metadata = plan.report.metadata
         profile = PROFILES[metadata.profile]
-        write_metadata(root, profile, metadata.options, reposeed.check.bundled_versions())
+        write_metadata(
+            root,
+            profile,
+            metadata.options,
+            reposeed.check.bundled_versions(),
+            exclude=plan.persisted_exclude,
+        )
 
 
 def _action_label(kind: ActionKind, *, dry_run: bool) -> str:
@@ -264,20 +322,26 @@ def _format_metadata_lines(plan: UpdatePlan, *, dry_run: bool) -> list[str]:
             recorded = delta.recorded or "<none>"
             current = delta.current or "<removed>"
             lines.append(f"  {delta.key}: {recorded} -> {current}")
+        lines.extend(f"  exclude: +{pattern}" for pattern in plan.added_exclude)
         lines.append(f"  {verb}  {METADATA_FILE}")
     elif plan.conflicts and not plan.partial:
         lines.append("")
         lines.append(f"Metadata ({METADATA_FILE}): kept unchanged due to unresolved conflicts.")
     elif plan.partial and plan.actions:
+        flag_desc = "/".join(plan.partial_flags) if plan.partial_flags else "--only"
         lines.append("")
-        lines.append(f"Metadata ({METADATA_FILE}): kept unchanged (partial update with --only).")
+        lines.append(
+            f"Metadata ({METADATA_FILE}): kept unchanged (partial update with {flag_desc})."
+        )
     return lines
 
 
 def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
     """Format a human-readable summary of planned or applied updates."""
     if not plan.has_changes:
-        return "Already up to date."
+        lines = ["Already up to date."]
+        lines.extend(format_excluded_lines(plan.report.excluded_files))
+        return "\n".join(lines)
 
     lines: list[str] = []
     if dry_run:
@@ -296,6 +360,7 @@ def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
                 lines.append(f"  {label}  {action.path}")
 
     lines.extend(_format_metadata_lines(plan, dry_run=dry_run))
+    lines.extend(format_excluded_lines(plan.report.excluded_files))
 
     if plan.conflicts:
         count = len(plan.conflicts)
@@ -309,18 +374,18 @@ def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
     return "\n".join(lines)
 
 
-def run_update(
-    root: Path,
-    *,
-    only: Sequence[str] = (),
-    dry_run: bool = False,
-    allow_dirty: bool = False,
-) -> int:
+def run_update(root: Path, options: UpdateOptions | None = None) -> int:
     """Execute ``reposeed update`` and return exit status 0 (ok) or 1 (conflicts)."""
-    plan = plan_update(root, only=only)
-    if not dry_run and not allow_dirty:
+    opts = UpdateOptions() if options is None else options
+    plan = plan_update(
+        root,
+        only=opts.only,
+        exclude=opts.exclude,
+        save_exclude=opts.save_exclude,
+    )
+    if not opts.dry_run and not opts.allow_dirty:
         ensure_clean_git_tree(root)
-    if not dry_run and plan.has_changes:
+    if not opts.dry_run and plan.has_changes:
         apply_update(root, plan)
-    print(format_update_plan(plan, dry_run=dry_run))
+    print(format_update_plan(plan, dry_run=opts.dry_run))
     return 1 if plan.conflicts else 0
