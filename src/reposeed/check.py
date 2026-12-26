@@ -20,14 +20,7 @@ from reposeed.metadata import (
     read_contained_bytes,
     sha256_text,
 )
-from reposeed.profiles import (
-    PROFILES,
-    FileSpec,
-    Profile,
-    include_file,
-    uses_docker,
-    uses_playwright,
-)
+from reposeed.profiles import PROFILES, FileSpec, Profile, active_files
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
 
@@ -230,16 +223,7 @@ def _partition_active_specs(
 ) -> tuple[list[tuple[FileSpec, str]], list[str]]:
     eligible: list[tuple[FileSpec, str]] = []
     skipped_starter: list[str] = []
-    playwright = uses_playwright(profile, options.playwright)
-    docker = uses_docker(profile, options.docker)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright,
-            docker=docker,
-        ):
-            continue
+    for spec in active_files(profile, options):
         rel_path = render(spec.dest, context, source=spec.dest)
         if spec.ownership == "starter" and not allow_starter:
             skipped_starter.append(rel_path)
