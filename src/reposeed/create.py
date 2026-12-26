@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from reposeed.metadata import write_metadata
+from reposeed._paths import read_bytes_nofollow, validate_target_path
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.naming import (
     DEFAULT_PROJECT_NAME,
     DEFAULT_RUFF_TARGET,
@@ -141,16 +142,58 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     return versions[key]
 
 
-def _resolve_project_name(options: "Options") -> tuple[str, bool]:
-    normalized = normalize_project_name(options.name)
+def validate_project_name(
+    raw_name: str,
+    profile: Profile,
+    *,
+    allow_default_fallback: bool = False,
+    interactive: bool = False,
+) -> tuple[str, bool]:
+    """Normalize and validate ``raw_name`` against ``profile`` rules.
+
+    Returns ``(normalized_project_name, used_default_name)``.
+    """
+    normalized = normalize_project_name(raw_name)
     if normalized is not None:
-        return normalized, False
-    if not options.name_from_cwd:
-        raise SetupError(
-            f'"{options.name}" contains no ASCII letters or digits. '
-            "Pass --name with a valid project name."
+        project, used_default_name = normalized, False
+    elif allow_default_fallback:
+        project, used_default_name = DEFAULT_PROJECT_NAME, True
+    else:
+        guidance = (
+            "Enter a project name with ASCII letters or digits."
+            if interactive
+            else "Pass --name with a valid project name."
         )
-    return DEFAULT_PROJECT_NAME, True
+        raise SetupError(f'"{raw_name}" contains no ASCII letters or digits. {guidance}')
+
+    _check_names(profile, project, interactive=interactive)
+    return project, used_default_name
+
+
+def validate_target_folder(options: "Options", cwd: Path, home: Path) -> Path:
+    """Resolve the target folder for ``options`` and validate that it can be scaffolded."""
+    root = _resolve_root(options, cwd)
+    _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
+    return root
+
+
+def validate_uv(runner: Runner, versions: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Verify ``uv`` meets ``UV_MIN`` and return the loaded bundled versions mapping."""
+    resolved_versions = bundled_versions() if versions is None else versions
+    uv_min = _pin(resolved_versions, "UV_MIN")
+    require_uv(runner, uv_min)
+    return resolved_versions
+
+
+def validate_profile_tools(
+    profile: Profile, runner: Runner, versions: Mapping[str, str] | None = None
+) -> None:
+    """Verify profile-specific external tools (such as Node.js for frontend profiles)."""
+    if not profile.needs_node:
+        return
+    resolved_versions = bundled_versions() if versions is None else versions
+    node_min = _pin(resolved_versions, "NODE_MIN")
+    require_node(runner, node_min, profile.name)
 
 
 def _resolve_root(options: "Options", cwd: Path) -> Path:
@@ -213,7 +256,8 @@ def _check_existing_dir(root: Path, *, force: bool, skip_if_exists: bool = False
         raise SetupError(f"Target path exists and is not a directory: {root}")
     if force:
         return
-    if (root / MARKER_NAME).exists():
+    marker = root / MARKER_NAME
+    if marker.exists() or marker.is_symlink():
         raise SetupError(
             f"{MARKER_NAME} exists from an incomplete run. "
             "Run reposeed --force to clean up and retry."
@@ -251,22 +295,30 @@ def _check_folder(
             break
 
 
-def _check_names(profile: Profile, project: str) -> None:
+def _check_names(profile: Profile, project: str, *, interactive: bool = False) -> None:
     """Refuse names that would generate a project unable to import or install itself."""
     if profile.layout == "single":
         uv_project, package = project, package_name(project)
     else:
         uv_project, package = f"{project}-{BACKEND}", f"{package_name(project)}_{BACKEND}"
     if not package.isidentifier() or keyword.iskeyword(package):
+        guidance = (
+            "Enter a name that starts with a letter and is not a Python keyword."
+            if interactive
+            else "Pass --name with a name that starts with a letter and is not a Python keyword."
+        )
         raise SetupError(
             f'"{package}" is not a valid Python package name (from project name "{project}"). '
-            "Pass --name with a name that starts with a letter and is not a Python keyword."
+            f"{guidance}"
         )
     installed = {project_name(PIN_PACKAGES[key]) for add in profile.uv_adds for key in add.pins}
     if uv_project in installed:
+        guidance = (
+            "Enter a different name." if interactive else "Pass --name with a different name."
+        )
         raise SetupError(
             f'The project name "{uv_project}" is also the name of a package RepoSeed installs. '
-            "Pass --name with a different name."
+            f"{guidance}"
         )
 
 
@@ -292,21 +344,18 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
         )
     if options.docker is not None and not profile.supports_docker:
         raise SetupError("--docker/--no-docker is not supported for the desktop profile.")
-    root = _resolve_root(options, cwd)
-    _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
-    project, used_default_name = _resolve_project_name(options)
-    _check_names(profile, project)
+    root = validate_target_folder(options, cwd, home)
+    project, used_default_name = validate_project_name(
+        options.name, profile, allow_default_fallback=options.name_from_cwd
+    )
 
     versions = bundled_versions()
-    uv_min = _pin(versions, "UV_MIN")
-    node_min = _pin(versions, "NODE_MIN") if profile.needs_node else None
     for add in profile.uv_adds:
         for key in add.pins:
             _pin(versions, key)
 
-    require_uv(runner, uv_min)
-    if node_min is not None:
-        require_node(runner, node_min, profile.name)
+    validate_uv(runner, versions)
+    validate_profile_tools(profile, runner, versions)
 
     parsed_target = parse_ruff_target(options.python)
     ruff_target = parsed_target or DEFAULT_RUFF_TARGET
@@ -407,6 +456,7 @@ def _write_files(
             continue
         if tracker is not None:
             tracker.backup(path)
+            tracker.register_path(path)
         if item.mode == "append":
             append_file(path, item.text, root=prepared.root)
         else:
@@ -416,9 +466,12 @@ def _write_files(
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
     if options.no_git or options.no_install_hooks:
         return
+    validate_target_path(root / ".git", root)
     if not (root / ".git").is_dir():
         _warn("No .git directory found. Skipping hook installation.")
         return
+    if profile.layout == "split":
+        validate_target_path(root / BACKEND, root)
     message, commands = _HOOKS[profile.hooks]
     _say(message)
     for command in commands:
@@ -442,31 +495,38 @@ def _init_python_command(profile: Profile, options: "Options", project: str) -> 
     return init
 
 
-def _set_initial_pyproject_version(pyproject: Path, version: str) -> None:
+def _set_initial_pyproject_version(pyproject: Path, version: str, *, root: Path) -> None:
+    validate_target_path(pyproject, root)
     if not pyproject.is_file():
         return
-    text = pyproject.read_bytes().decode("utf-8")
+    text = read_bytes_nofollow(pyproject).decode("utf-8")
     updated = text.replace('version = "0.1.0"', f'version = "{version}"', 1)
     if updated != text:
-        write_file(pyproject, updated)
+        write_file(pyproject, updated, root=root)
 
 
 def _init_python(
     profile: Profile, options: "Options", project: str, runner: Runner, root: Path
 ) -> None:
+    if profile.layout == "split":
+        validate_target_path(root / BACKEND, root)
+    if not options.no_git:
+        validate_target_path(root / ".git", root)
     init = _init_python_command(profile, options, project)
     runner.run(init, root)
     _set_initial_pyproject_version(
-        _python_dir(profile, root) / "pyproject.toml", options.version_format
+        _python_dir(profile, root) / "pyproject.toml", options.version_format, root=root
     )
     if profile.layout == "single":
         return
     # The repository is the root folder, so git is set up here only after uv init succeeds.
-    if not options.no_git and not (root / ".git").exists():
-        if runner.which("git") is None:
-            _warn("git was not found on PATH. Skipping git init.")
-        else:
-            runner.run(["git", "init"], root)
+    if not options.no_git:
+        validate_target_path(root / ".git", root)
+        if not (root / ".git").exists():
+            if runner.which("git") is None:
+                _warn("git was not found on PATH. Skipping git init.")
+            else:
+                runner.run(["git", "init"], root)
 
 
 def _frontend_commands(profile: Profile, *, playwright: bool) -> list[_PlannedCommand]:
@@ -498,6 +558,8 @@ def _install_backend(
             return
         if add.message:
             _say_step(add.message, runner, split)
+        if profile.layout == "split":
+            validate_target_path(python_dir, prepared.root)
         _run_command(
             runner,
             _uv_add_command(add, prepared.versions, frozen=index < last_uv_add),
@@ -589,6 +651,7 @@ def _install_frontend(
         if split.cancel.is_set():
             return
         _say_step("Installing frontend dependencies...", runner, split)
+        validate_target_path(frontend, root)
         _run_command(
             runner,
             ["npm", "install", "--no-audit", "--legacy-peer-deps"],
@@ -599,6 +662,7 @@ def _install_frontend(
         if split.cancel.is_set():
             return
         _say_step("Installing Playwright Chromium...", runner, split)
+        validate_target_path(frontend, root)
         _run_command(
             runner,
             ["npm", "exec", "playwright", "install", "chromium"],
@@ -634,6 +698,8 @@ def _wait_first_error(
 
 def _install_split_dependencies(prepared: _Preflight, runner: Runner, *, playwright: bool) -> None:
     profile = prepared.profile
+    validate_target_path(prepared.root / BACKEND, prepared.root)
+    validate_target_path(prepared.root / FRONTEND, prepared.root)
     cancel = threading.Event()
     output_lock = threading.Lock()
     backend_split = _SplitContext(prefix=BACKEND, cancel=cancel, output_lock=output_lock)
@@ -739,6 +805,38 @@ def _backup_known_files(
         tracker.backup(root / render(spec.dest, context, source=spec.dest))
 
 
+def _watch_scopes(profile: Profile) -> tuple[str, ...]:
+    """Return the directories subprocesses may modify for scoped rollback tracking."""
+    if profile.layout == "split":
+        return ("", BACKEND, FRONTEND, ".git/hooks")
+    return ("", ".git/hooks")
+
+
+def _init_package_init(prepared: _Preflight) -> Path:
+    """Return the package ``__init__.py`` path that ``uv init --package`` creates."""
+    python_dir = _python_dir(prepared.profile, prepared.root)
+    package_key = "PACKAGE_NAME" if prepared.profile.layout == "single" else "BACKEND_PACKAGE_NAME"
+    return python_dir / "src" / prepared.context[package_key] / "__init__.py"
+
+
+def _write_metadata(
+    prepared: _Preflight,
+    options: "Options",
+    tracker: RollbackTracker | None,
+) -> None:
+    metadata_path = prepared.root / METADATA_FILE
+    if tracker is not None:
+        tracker.backup(metadata_path)
+        tracker.register_path(metadata_path)
+    write_metadata(
+        prepared.root,
+        prepared.profile,
+        options,
+        prepared.versions,
+        context=prepared.context,
+    )
+
+
 def _sync_tracker(tracker: RollbackTracker | None) -> None:
     if tracker is not None:
         tracker.sync()
@@ -781,13 +879,13 @@ def _scaffold_files_and_deps(
             tracker,
             dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
         )
-        write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+        _write_metadata(prepared, options, tracker)
         _sync_tracker(tracker)
         return
 
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
-    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+    _write_metadata(prepared, options, tracker)
     _sync_tracker(tracker)
 
 
@@ -841,9 +939,10 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.force and not created_root:
             cleanup_incomplete(root, prepared.profile.fresh_paths)
         if not created_root:
-            tracker = RollbackTracker(root)
+            tracker = RollbackTracker(root, watch_scopes=_watch_scopes(prepared.profile))
             tracker.start()
             _backup_known_files(prepared.profile, options, prepared.context, root, tracker)
+            tracker.register_path(_init_package_init(prepared))
         _init_python(prepared.profile, options, prepared.context["PROJECT_NAME"], runner, root)
         if options.skip_if_exists and tracker is not None:
             tracker.restore_backups()

@@ -8,13 +8,16 @@ from pathlib import Path
 import pytest
 
 import reposeed.check
+import reposeed.cli
 import reposeed.create
+import reposeed.merge
+import reposeed.metadata
 import reposeed.update
 from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE, load_metadata
 from reposeed.profiles import PROFILES
-from reposeed.render import read_template
+from reposeed.render import UnsafePathError, read_template
 from reposeed.versions import bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -97,6 +100,18 @@ def test_help_documents_update_subcommand(capsys: pytest.CaptureFixture[str]) ->
     assert "--exclude" in update_out
     assert "--save-exclude" in update_out
     assert "--allow-dirty" in update_out
+    assert "--force" in update_out
+    assert "--conflict" in update_out
+    assert "--no-sync-deps" in update_out
+    assert "--python" in update_out
+    assert "--type-mode" in update_out
+    assert "--version-format" in update_out
+    assert "--github-actions" in update_out
+    assert "--no-github-actions" in update_out
+    assert "--playwright" in update_out
+    assert "--no-playwright" in update_out
+    assert "--reconfigure" in update_out
+    assert "-i" in update_out
 
 
 def test_update_clean_project_is_noop(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -144,21 +159,37 @@ def test_update_all_profiles_refreshes_files_and_metadata(
     updated_versions = dict(bundled_versions())
     updated_versions["PY_RUFF"] = "9.9.9"
     monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
     capsys.readouterr()
 
     assert main(["update", str(project)]) == 0
     out = capsys.readouterr().out
-    assert "scripts/check.py" in out
-    assert ".editorconfig" in out
+    assert "kept  scripts/check.py" in out
+    assert "created  .editorconfig" in out
     assert "PY_RUFF" in out
     assert METADATA_FILE in out
 
+    # Missing managed file was recreated; local-only edit to scripts/check.py was preserved.
     assert (project / ".editorconfig").is_file()
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# drifted\n"
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") == "# drifted\n"
+    expected_cwd = project / "backend" if PROFILES[profile].layout == "split" else project
+    assert uv_calls == [(("uv", "add", "--dev", "ruff==9.9.9"), expected_cwd)]
     refreshed = load_metadata(project)
     assert refreshed.versions["PY_RUFF"] == "9.9.9"
     assert refreshed.reposeed_version == reposeed.__version__
 
+    # Re-running check still reports the intentional local-only modification to scripts/check.py,
+    # and passing --force resets it to clean.
+    assert (
+        main(["update", str(project), "--allow-dirty", "--force", "--only", "scripts/check.py"])
+        == 0
+    )
+    capsys.readouterr()
     assert main(["check", str(project)]) == 0
     assert capsys.readouterr().out == "No drift detected.\n"
 
@@ -182,8 +213,9 @@ def test_update_dry_run_previews_without_modifying_disk(
 
     assert tree(project) == before
     assert "Dry run: no files will be modified." in out
-    assert "overwrite  scripts/check.py" in out
+    assert "keep  scripts/check.py" in out
     assert "create  .editorconfig" in out
+    assert "uv add --dev ruff==9.9.9" in out
     assert f"PY_RUFF: {old_ruff} -> 9.9.9" in out
     assert f"refresh  {METADATA_FILE}" in out
 
@@ -201,7 +233,7 @@ def test_update_only_updates_matching_paths_and_preserves_metadata(
     meta_before = (project / METADATA_FILE).read_bytes()
     capsys.readouterr()
 
-    assert main(["update", str(project), "--only", r"scripts\*.py"]) == 0
+    assert main(["update", str(project), "--only", r"scripts\*.py", "--force"]) == 0
     out = capsys.readouterr().out
     assert "scripts/check.py" in out
     assert "README.md" not in out
@@ -235,8 +267,8 @@ def test_update_dirty_git_tree_rejected_unless_allow_dirty(
     assert tree(project) == before
     capsys.readouterr()
 
-    # With --allow-dirty, the update proceeds.
-    assert main(["update", str(project), "--allow-dirty"]) == 0
+    # With --allow-dirty and --force, the update proceeds.
+    assert main(["update", str(project), "--allow-dirty", "--force"]) == 0
     assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# uncommitted edit\n"
     assert main(["check", str(project)]) == 0
 
@@ -326,6 +358,7 @@ def test_update_append_replaces_block_preserving_user_additions(
     updated_versions["PY_RUFF"] = "9.9.9"
     updated_versions["UV_MIN"] = "9.0.0"
     monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", lambda _cmd, _cwd: None)
     capsys.readouterr()
 
     # Dry-run shows append-block replacements without mutating files.
@@ -365,12 +398,14 @@ def test_update_append_conflict_skips_file_keeps_metadata_stale_and_exits_1(
         "line-length = 100", "line-length = 88"
     )
     pyproject.write_text(custom_pyproject, encoding="utf-8")
-    (project / "scripts/check.py").write_text("# drifted\n", encoding="utf-8")
+    (project / ".editorconfig").unlink()
 
     updated_versions = dict(bundled_versions())
     old_ruff = updated_versions["PY_RUFF"]
     updated_versions["PY_RUFF"] = "9.9.9"
     monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[object] = []
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", lambda cmd, cwd: uv_calls.append(cmd))
     meta_before = (project / METADATA_FILE).read_bytes()
     capsys.readouterr()
 
@@ -381,13 +416,14 @@ def test_update_append_conflict_skips_file_keeps_metadata_stale_and_exits_1(
     assert "conflict (skip)  pyproject.toml" in dry_out
     assert tree(project) == before
 
-    # Apply skips pyproject.toml, updates non-conflicting files, keeps .reposeed.json stale.
+    # Apply skips pyproject.toml, updates non-conflicting files, skips uv add, keeps metadata stale.
     assert main(["update", str(project)]) == 1
     out = capsys.readouterr().out
     assert "conflict (skipped)  pyproject.toml" in out
     assert "kept unchanged due to unresolved conflicts" in out
     assert pyproject.read_text(encoding="utf-8") == custom_pyproject
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# drifted\n"
+    assert (project / ".editorconfig").is_file()
+    assert uv_calls == []
     assert (project / METADATA_FILE).read_bytes() == meta_before
     assert load_metadata(project).versions["PY_RUFF"] == old_ruff
 
@@ -424,7 +460,6 @@ def test_update_docker_project_refreshes_dockerfile_and_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _scaffold(tmp_path, replace(BASE, profile="web", docker=True))
-    (project / "Dockerfile").write_text("# drifted\n", encoding="utf-8")
 
     updated_versions = dict(bundled_versions())
     updated_versions["DOCKER_UV"] = "99.0.0"
@@ -449,7 +484,7 @@ def test_update_preserves_persistent_exclude_and_refreshes_metadata(
 
     (project / "Dockerfile").write_text("# custom docker\n", encoding="utf-8")
     (project / ".github/workflows/ci.yml").write_text("# custom ci\n", encoding="utf-8")
-    (project / "scripts/check.py").write_text("# drifted\n", encoding="utf-8")
+    (project / ".editorconfig").unlink()
 
     meta_path = project / METADATA_FILE
     meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -459,20 +494,21 @@ def test_update_preserves_persistent_exclude_and_refreshes_metadata(
     updated_versions = dict(bundled_versions())
     updated_versions["PY_RUFF"] = "9.9.9"
     monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", lambda _cmd, _cwd: None)
     capsys.readouterr()
 
     assert main(["update", str(project)]) == 0
     out = capsys.readouterr().out
-    assert "updated  scripts/check.py" in out
+    assert "created  .editorconfig" in out
     assert f"refreshed  {METADATA_FILE}" in out
     assert "Excluded files (2):" in out
     assert "  Dockerfile" in out
     assert "  .github/workflows/ci.yml" in out
 
-    # Excluded files must not be overwritten; other drifted files are updated.
+    # Excluded files must not be overwritten; other missing managed files are recreated.
     assert (project / "Dockerfile").read_text(encoding="utf-8") == "# custom docker\n"
     assert (project / ".github/workflows/ci.yml").read_text(encoding="utf-8") == "# custom ci\n"
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# drifted\n"
+    assert (project / ".editorconfig").is_file()
 
     # Metadata refreshes pins and version while preserving exclude.
     refreshed = load_metadata(project)
@@ -487,8 +523,8 @@ def test_update_ephemeral_cli_exclude_is_partial_and_keeps_metadata_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _scaffold(tmp_path)
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
-    (project / "scripts/check.py").write_text("# drifted check\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    (project / "scripts/check.py").unlink()
 
     updated_versions = dict(bundled_versions())
     updated_versions["PY_RUFF"] = "9.9.9"
@@ -496,15 +532,15 @@ def test_update_ephemeral_cli_exclude_is_partial_and_keeps_metadata_unchanged(
     meta_before = (project / METADATA_FILE).read_bytes()
     capsys.readouterr()
 
-    assert main(["update", str(project), "--exclude", "README.md"]) == 0
+    assert main(["update", str(project), "--exclude", ".editorconfig"]) == 0
     out = capsys.readouterr().out
-    assert "updated  scripts/check.py" in out
+    assert "created  scripts/check.py" in out
     assert "kept unchanged (partial update with --exclude)" in out
     assert "Excluded files (1):" in out
-    assert "  README.md" in out
+    assert "  .editorconfig" in out
 
-    assert (project / "README.md").read_text(encoding="utf-8") == "# custom readme\n"
-    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# drifted check\n"
+    assert (project / ".editorconfig").read_text(encoding="utf-8") == "# custom editorconfig\n"
+    assert (project / "scripts/check.py").is_file()
     assert (project / METADATA_FILE).read_bytes() == meta_before
 
 
@@ -540,10 +576,11 @@ def test_update_save_exclude_persists_patterns_and_refreshes_metadata(
     capsys.readouterr()
 
     # Adding another exclude merges without duplicating existing patterns and refreshes pins.
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
     updated_versions = dict(bundled_versions())
     updated_versions["PY_RUFF"] = "9.9.9"
     monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", lambda _cmd, _cwd: None)
 
     assert (
         main(
@@ -553,14 +590,14 @@ def test_update_save_exclude_persists_patterns_and_refreshes_metadata(
                 "--exclude",
                 "Dockerfile",
                 "--exclude",
-                "README.md",
+                ".editorconfig",
                 "--save-exclude",
             ]
         )
         == 0
     )
     refreshed = load_metadata(project)
-    assert refreshed.exclude == ("Dockerfile", "README.md")
+    assert refreshed.exclude == ("Dockerfile", ".editorconfig")
     assert refreshed.versions["PY_RUFF"] == "9.9.9"
 
 
@@ -568,7 +605,7 @@ def test_update_save_exclude_keeps_metadata_unchanged_on_conflict_and_rejects_in
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project = _scaffold(tmp_path)
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
     pyproject = project / "pyproject.toml"
     pyproject.write_text(
         pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
@@ -577,7 +614,7 @@ def test_update_save_exclude_keeps_metadata_unchanged_on_conflict_and_rejects_in
     meta_before = (project / METADATA_FILE).read_bytes()
     capsys.readouterr()
 
-    assert main(["update", str(project), "--exclude", "README.md", "--save-exclude"]) == 1
+    assert main(["update", str(project), "--exclude", ".editorconfig", "--save-exclude"]) == 1
     out = capsys.readouterr().out
     assert "conflict (skipped)  pyproject.toml" in out
     assert "kept unchanged due to unresolved conflicts" in out
@@ -593,10 +630,601 @@ def test_update_save_exclude_keeps_metadata_unchanged_on_conflict_and_rejects_in
 def test_update_already_up_to_date_reports_excluded_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    project = _scaffold(tmp_path, replace(BASE, exclude=("README.md",)))
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
+    project = _scaffold(tmp_path, replace(BASE, exclude=(".editorconfig",)))
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
     capsys.readouterr()
 
     assert main(["update", str(project)]) == 0
     out = capsys.readouterr().out
-    assert out == "Already up to date.\n\nExcluded files (1):\n  README.md\n"
+    assert out == "Already up to date.\n\nExcluded files (1):\n  .editorconfig\n"
+
+
+@pytest.mark.parametrize(
+    ("profile", "starter_files"),
+    [
+        (
+            "base",
+            (
+                "src/demo_app/__main__.py",
+                "tests/test_smoke.py",
+                "README.md",
+                "CHANGELOG.md",
+                "AGENTS.md",
+            ),
+        ),
+        ("desktop", ("src/demo_app/__main__.py", "src/demo_app/ui/main_window.py", "README.md")),
+        ("web", ("backend/src/demo_app_backend/main.py", "frontend/package.json", "README.md")),
+        ("game", ("backend/src/demo_app_backend/main.py", "frontend/package.json", "README.md")),
+    ],
+)
+def test_update_leaves_starter_files_untouched_unless_only_and_force(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    starter_files: tuple[str, ...],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    _init_git_repo(project)
+    for rel in starter_files:
+        (project / rel).write_text("# user code\n", encoding="utf-8")
+    _commit_all(project, "User edits to starter files")
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 0
+    assert capsys.readouterr().out == "Already up to date.\n"
+    for rel in starter_files:
+        assert (project / rel).read_text(encoding="utf-8") == "# user code\n"
+
+    # Opting in with --only + --force resets README.md cleanly.
+    assert main(["update", str(project), "--only", "README.md", "--force"]) == 0
+    assert (project / "README.md").read_text(encoding="utf-8") != "# user code\n"
+
+
+def test_update_unmatched_only_exits_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--only", "does-not-exist"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: --only pattern 'does-not-exist' matched no managed files." in captured.err
+
+
+@pytest.mark.parametrize("git_available", [True, False])
+def test_update_three_way_merge_clean_and_keep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    git_available: bool,
+) -> None:
+    if not git_available:
+        monkeypatch.setattr(reposeed.merge.shutil, "which", lambda _name: None)
+
+    project = _scaffold(tmp_path)
+    ci_path = project / ".github/workflows/ci.yml"
+    original_ci = ci_path.read_text(encoding="utf-8")
+
+    # Non-overlapping local edit (append custom comment at end) + upstream edit (change job name).
+    ci_path.write_text(original_ci + "# local custom comment\n", encoding="utf-8")
+    real_read_template = read_template
+
+    def upstream_v2(name: str) -> str:
+        text = real_read_template(name)
+        if name == "base/ci.yml":
+            return text.replace("name: ci", "name: ci-v2", 1)
+        return text
+
+    monkeypatch.setattr(reposeed.check, "read_template", upstream_v2)
+    monkeypatch.setattr(reposeed.metadata, "read_template", upstream_v2)
+    capsys.readouterr()
+
+    # Dry-run previews merge without modifying disk.
+    before = tree(project)
+    assert main(["update", str(project), "--dry-run"]) == 0
+    assert "merge  .github/workflows/ci.yml" in capsys.readouterr().out
+    assert tree(project) == before
+
+    # Apply performs clean 3-way merge and refreshes .reposeed.json baseline.
+    assert main(["update", str(project)]) == 0
+    assert "merged  .github/workflows/ci.yml" in capsys.readouterr().out
+    merged_ci = ci_path.read_text(encoding="utf-8")
+    assert "name: ci-v2" in merged_ci
+    assert "# local custom comment" in merged_ci
+
+    # Subsequent update with same upstream keeps the merged file untouched and exits 0.
+    assert main(["update", str(project)]) == 0
+    assert "kept  .github/workflows/ci.yml" in capsys.readouterr().out
+    assert ci_path.read_text(encoding="utf-8") == merged_ci
+
+
+@pytest.mark.parametrize("git_available", [True, False])
+def test_update_three_way_merge_conflict_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    git_available: bool,
+) -> None:
+    if not git_available:
+        monkeypatch.setattr(reposeed.merge.shutil, "which", lambda _name: None)
+
+    project = _scaffold(tmp_path)
+    ci_path = project / ".github/workflows/ci.yml"
+    original_ci = ci_path.read_text(encoding="utf-8")
+    real_read_template = read_template
+
+    def upstream_v2(name: str) -> str:
+        text = real_read_template(name)
+        if name == "base/ci.yml":
+            return text.replace("name: ci", "name: ci-upstream", 1)
+        return text
+
+    monkeypatch.setattr(reposeed.check, "read_template", upstream_v2)
+    monkeypatch.setattr(reposeed.metadata, "read_template", upstream_v2)
+    ci_local_conflict = original_ci.replace("name: ci", "name: ci-local", 1)
+    ci_path.write_text(ci_local_conflict, encoding="utf-8")
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    # --conflict skip: leaves local file untouched, metadata unchanged, exit 1.
+    assert main(["update", str(project), "--conflict", "skip"]) == 1
+    assert "conflict (skipped)  .github/workflows/ci.yml" in capsys.readouterr().out
+    assert ci_path.read_text(encoding="utf-8") == ci_local_conflict
+    assert not (project / ".github/workflows/ci.yml.rej").exists()
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+    # --conflict rej: leaves local file untouched, writes .rej unified diff, metadata unchanged.
+    assert main(["update", str(project), "--conflict", "rej"]) == 1
+    assert "conflict (wrote .rej)  .github/workflows/ci.yml" in capsys.readouterr().out
+    assert ci_path.read_text(encoding="utf-8") == ci_local_conflict
+    rej_path = project / ".github/workflows/ci.yml.rej"
+    assert rej_path.is_file()
+    rej_text = rej_path.read_text(encoding="utf-8")
+    assert "-name: ci" in rej_text
+    assert "+name: ci-upstream" in rej_text
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    rej_path.unlink()
+
+    # --conflict inline (default): writes conflict markers into target file, metadata unchanged.
+    assert main(["update", str(project)]) == 1
+    assert "conflict (markers written)  .github/workflows/ci.yml" in capsys.readouterr().out
+    marked = ci_path.read_text(encoding="utf-8")
+    assert "<<<<<<<" in marked
+    assert "=======" in marked
+    assert ">>>>>>>" in marked
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+    # --force overrides conflict and updates baseline in .reposeed.json.
+    assert main(["update", str(project), "--force"]) == 0
+    assert "name: ci-upstream" in ci_path.read_text(encoding="utf-8")
+    assert "<<<<<<<" not in ci_path.read_text(encoding="utf-8")
+    assert (project / METADATA_FILE).read_bytes() != meta_before
+
+
+def test_update_schema_v1_never_overwrites_local_edits_without_force(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    meta_path = project / METADATA_FILE
+    v2_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    v1_data = {k: v for k, v in v2_data.items() if k != "files"}
+    v1_data["schema_version"] = 1
+    meta_path.write_text(json.dumps(v1_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    check_script = project / "scripts/check.py"
+    check_script.write_text("# local edit in v1 repo\n", encoding="utf-8")
+    meta_before = meta_path.read_bytes()
+    capsys.readouterr()
+
+    # Without --force: conflict, file untouched, metadata stays v1, exit 1.
+    assert main(["update", str(project)]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  scripts/check.py" in out
+    assert check_script.read_text(encoding="utf-8") == "# local edit in v1 repo\n"
+    assert meta_path.read_bytes() == meta_before
+    assert load_metadata(project).schema_version == 1
+
+    # With --force: overwrites and upgrades .reposeed.json to schema_version 2.
+    assert main(["update", str(project), "--force"]) == 0
+    assert check_script.read_text(encoding="utf-8") != "# local edit in v1 repo\n"
+    upgraded = load_metadata(project)
+    assert upgraded.schema_version == 2
+    assert "scripts/check.py" in upgraded.files
+
+
+def test_update_no_sync_deps_and_uv_failure_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, docker=True))
+    updated_versions = dict(bundled_versions())
+    old_ruff = updated_versions["PY_RUFF"]
+    updated_versions["PY_RUFF"] = "9.9.9"
+    updated_versions["DOCKER_UV"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+
+    # 1. If uv add fails, .reposeed.json is NOT updated and exit code is 1.
+    def fail_uv(_cmd: object, _cwd: object) -> None:
+        raise reposeed.update.UpdateError("uv add failed")
+
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", fail_uv)
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 1
+    assert "uv add failed" in capsys.readouterr().err
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert load_metadata(project).versions["PY_RUFF"] == old_ruff
+
+    # 2. --no-sync-deps skips uv add, refreshes non-uv pins (DOCKER_UV), keeps PY_RUFF unchanged.
+    uv_called = False
+
+    def spy_uv(_cmd: object, _cwd: object) -> None:
+        nonlocal uv_called
+        uv_called = True
+
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", spy_uv)
+    assert main(["update", str(project), "--no-sync-deps"]) == 0
+    out = capsys.readouterr().out
+    assert not uv_called
+    assert "--no-sync-deps" in out
+    meta_after = load_metadata(project)
+    assert meta_after.versions["PY_RUFF"] == old_ruff
+    assert meta_after.versions["DOCKER_UV"] == "99.0.0"
+
+    # Subsequent check still reports PY_RUFF drift!
+    assert main(["check", str(project)]) == 1
+    assert f"PY_RUFF: {old_ruff} -> 9.9.9" in capsys.readouterr().out
+
+
+def test_update_python_and_type_mode_updates_templates_append_block_and_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", type_mode="strict"))
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8") + "\n[tool.custom]\nflag = true\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    before = tree(project)
+    assert (
+        main(["update", str(project), "--python", "3.13", "--type-mode", "standard", "--dry-run"])
+        == 0
+    )
+    dry_out = capsys.readouterr().out
+    assert tree(project) == before
+    assert "Dry run: no files will be modified." in dry_out
+    assert "update (append block)  pyproject.toml" in dry_out
+    assert "options.python: 3.12 -> 3.13" in dry_out
+    assert "options.type_mode: strict -> standard" in dry_out
+    assert f"refresh  {METADATA_FILE}" in dry_out
+
+    assert main(["update", str(project), "--python", "3.13", "--type-mode", "standard"]) == 0
+    out = capsys.readouterr().out
+    assert "updated (append block)  pyproject.toml" in out
+    assert "options.python: 3.12 -> 3.13" in out
+    assert "options.type_mode: strict -> standard" in out
+    assert "'uv sync'" in out
+
+    updated_pyproject = pyproject.read_text(encoding="utf-8")
+    assert 'target-version = "py313"' in updated_pyproject
+    assert 'pythonVersion = "3.13"' in updated_pyproject
+    assert 'typeCheckingMode = "standard"' in updated_pyproject
+    assert "[tool.custom]\nflag = true\n" in updated_pyproject
+
+    meta = load_metadata(project)
+    assert meta.options.python == "3.13"
+    assert meta.options.type_mode == "standard"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_version_format_updates_templates_and_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, version_format="0.0.0"))
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--version-format", "0.0"]) == 0
+    out = capsys.readouterr().out
+    assert "options.version_format: 0.0.0 -> 0.0" in out
+    assert load_metadata(project).options.version_format == "0.0"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_no_github_actions_deletes_unmodified_workflow_and_reenables(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    assert ci_path.is_file()
+    capsys.readouterr()
+
+    before = tree(project)
+    assert main(["update", str(project), "--no-github-actions", "--dry-run"]) == 0
+    dry_out = capsys.readouterr().out
+    assert tree(project) == before
+    assert "delete  .github/workflows/ci.yml" in dry_out
+    assert "options.no_github_actions: false -> true" in dry_out
+
+    assert main(["update", str(project), "--no-github-actions"]) == 0
+    out = capsys.readouterr().out
+    assert "deleted  .github/workflows/ci.yml" in out
+    assert not ci_path.exists()
+    assert load_metadata(project).options.no_github_actions is True
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    assert main(["update", str(project), "--github-actions"]) == 0
+    re_out = capsys.readouterr().out
+    assert "created  .github/workflows/ci.yml" in re_out
+    assert "options.no_github_actions: true -> false" in re_out
+    assert ci_path.is_file()
+    assert load_metadata(project).options.no_github_actions is False
+    assert main(["check", str(project)]) == 0
+
+
+def test_update_no_github_actions_conflicts_on_locally_edited_workflow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    edited = ci_path.read_text(encoding="utf-8") + "\n# local edit\n"
+    ci_path.write_text(edited, encoding="utf-8")
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-github-actions"]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  .github/workflows/ci.yml" in out
+    assert "deactivated conditional file was modified locally" in out
+    assert "kept unchanged due to unresolved conflicts" in out
+    assert ci_path.read_text(encoding="utf-8") == edited
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert load_metadata(project).options.no_github_actions is False
+
+
+def test_update_playwright_enable_and_disable_on_web_profile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web"))
+    pw_config = project / "frontend/playwright.config.ts"
+    pw_spec = project / "frontend/tests/web-smoke.spec.ts"
+    assert not pw_config.exists()
+    assert not pw_spec.exists()
+    assert "NPM_PLAYWRIGHT_TEST" not in load_metadata(project).versions
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--playwright"]) == 0
+    out = capsys.readouterr().out
+    assert "created  frontend/playwright.config.ts" in out
+    assert "created  frontend/tests/web-smoke.spec.ts" in out
+    assert "updated  scripts/check.py" in out
+    assert "updated  scripts/fix.py" in out
+    assert "updated (append block)  .gitignore" in out
+    assert "options.playwright: false -> true" in out
+    assert "NPM_PLAYWRIGHT_TEST" in out
+    assert "'npm --prefix frontend install'" in out
+    assert "'npm --prefix frontend exec playwright install chromium'" in out
+
+    assert pw_config.is_file()
+    assert pw_spec.is_file()
+    assert "playwright-report/" in (project / ".gitignore").read_text(encoding="utf-8")
+    assert "test:e2e" in (project / "scripts/check.py").read_text(encoding="utf-8")
+    meta = load_metadata(project)
+    assert meta.options.playwright is True
+    assert meta.versions["NPM_PLAYWRIGHT_TEST"] == bundled_versions()["NPM_PLAYWRIGHT_TEST"]
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+    # Disabling Playwright removes unmodified Playwright files and removes pin.
+    assert main(["update", str(project), "--no-playwright"]) == 0
+    off_out = capsys.readouterr().out
+    assert "deleted  frontend/playwright.config.ts" in off_out
+    assert "deleted  frontend/tests/web-smoke.spec.ts" in off_out
+    assert "options.playwright: true -> false" in off_out
+    assert not pw_config.exists()
+    assert not pw_spec.exists()
+    off_meta = load_metadata(project)
+    assert off_meta.options.playwright is False
+    assert "NPM_PLAYWRIGHT_TEST" not in off_meta.versions
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_no_playwright_conflicts_on_edited_spec_in_game_profile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="game"))
+    spec_path = project / "frontend/tests/game-smoke.spec.ts"
+    edited = spec_path.read_text(encoding="utf-8") + "\n// custom test\n"
+    spec_path.write_text(edited, encoding="utf-8")
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-playwright"]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  frontend/tests/game-smoke.spec.ts" in out
+    assert spec_path.read_text(encoding="utf-8") == edited
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+
+@pytest.mark.parametrize(
+    ("profile", "flag"),
+    [
+        ("base", "--playwright"),
+        ("base", "--no-playwright"),
+        ("desktop", "--playwright"),
+        ("desktop", "--no-playwright"),
+    ],
+)
+def test_update_rejects_playwright_flags_on_non_node_profiles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], profile: str, flag: str
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    capsys.readouterr()
+
+    assert main(["update", str(project), flag]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--playwright/--no-playwright only applies to profiles with a frontend" in captured.err
+
+
+def test_update_rejects_invalid_python_version_and_conflicting_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "not-a-version"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Invalid Python version" in captured.err
+
+    for bad_args in (
+        ["update", str(project), "--github-actions", "--no-github-actions"],
+        ["update", str(project), "--playwright", "--no-playwright"],
+    ):
+        with pytest.raises(SystemExit) as info:
+            main(bad_args)
+        assert info.value.code == 2
+
+
+@pytest.mark.parametrize("flag", ["--reconfigure", "-i"])
+def test_update_reconfigure_requires_interactive_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    project = _scaffold(tmp_path)
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: False)
+    capsys.readouterr()
+
+    assert main(["update", str(project), flag]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--reconfigure requires an interactive terminal" in captured.err
+
+
+def test_update_reconfigure_interactive_applies_aborts_and_noops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web"))
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    # Pressing Enter on every prompt keeps saved options and is a no-op.
+    before = tree(project)
+    noop_answers = iter(["", "", "", "", "", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(noop_answers))
+    assert main(["update", str(project), "--reconfigure"]) == 0
+    noop_out = capsys.readouterr().out
+    assert "Summary:" in noop_out
+    assert "Already up to date." in noop_out
+    assert tree(project) == before
+
+    # Declining confirmation aborts cleanly with exit code 130.
+    abort_answers = iter(["3.13", "strict", "0.0", "y", "y", "n"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(abort_answers))
+    assert main(["update", str(project), "-i"]) == 130
+    abort_out = capsys.readouterr().out
+    assert "Aborted." in abort_out
+    assert tree(project) == before
+
+    # Confirming changes applies updates and persists .reposeed.json.
+    apply_answers = iter(["3.13", "", "", "y", "y", "y"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(apply_answers))
+    assert main(["update", str(project), "--reconfigure"]) == 0
+    apply_out = capsys.readouterr().out
+    assert "options.python: 3.12 -> 3.13" in apply_out
+    assert "options.playwright: false -> true" in apply_out
+    assert (project / "frontend/playwright.config.ts").is_file()
+    meta = load_metadata(project)
+    assert meta.options.python == "3.13"
+    assert meta.options.playwright is True
+    assert main(["check", str(project)]) == 0
+
+
+def test_update_deactivated_symlink_refused_without_unlinking_outside_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    outside = tmp_path / "outside_ci.yml"
+    outside.write_bytes(ci_path.read_bytes())
+    ci_path.unlink()
+    try:
+        ci_path.symlink_to(outside)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"symlinks unavailable on this platform: {error}")
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--no-github-actions"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err
+    assert outside.is_file()
+
+
+def test_update_only_with_option_flags_preserves_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13", "--only", "pyproject.toml"]) == 0
+    out = capsys.readouterr().out
+    assert "updated (append block)  pyproject.toml" in out
+    assert "kept unchanged (partial update with --only)" in out
+    assert 'pythonVersion = "3.13"' in (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert load_metadata(project).options.python == "3.12"
+
+
+def test_apply_update_rejects_symlinked_parent_directory(tmp_path: Path) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# drifted\n", encoding="utf-8")
+    plan = reposeed.update.plan_update(project, reposeed.update.UpdateOptions(force=True))
+
+    outside_scripts = tmp_path / "outside_scripts"
+    outside_scripts.mkdir()
+    shutil.rmtree(project / "scripts")
+    try:
+        (project / "scripts").symlink_to(outside_scripts, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    with pytest.raises(UnsafePathError):
+        reposeed.update.apply_update(project, plan)
+
+    assert list(outside_scripts.iterdir()) == []
+
+
+def test_update_option_overrides_preserve_local_edits_with_schema_v2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="web", python="3.12", playwright=False))
+    editorconfig = project / ".editorconfig"
+    custom_editorconfig = editorconfig.read_text(encoding="utf-8") + "\n# local team tweak\n"
+    editorconfig.write_text(custom_editorconfig, encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13", "--playwright"]) == 0
+    out = capsys.readouterr().out
+    assert "kept  .editorconfig" in out
+    assert "created  frontend/tests/web-smoke.spec.ts" in out
+    assert "options.python: 3.12 -> 3.13" in out
+    assert "options.playwright: false -> true" in out
+    assert editorconfig.read_text(encoding="utf-8") == custom_editorconfig
+    assert (project / "frontend/tests/web-smoke.spec.ts").is_file()
+
+    meta = load_metadata(project)
+    assert meta.schema_version == 2
+    assert meta.options.python == "3.13"
+    assert meta.options.playwright is True
+    assert ".editorconfig" in meta.files
