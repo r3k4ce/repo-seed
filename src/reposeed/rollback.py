@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from reposeed._paths import resolve_safe_relative
+
 MARKER_NAME = ".reposeed-incomplete"
 
 
@@ -81,26 +83,7 @@ def _safe_relative(root: Path, rel: str) -> Path | None:
     """Resolve ``rel`` inside ``root`` if it is a safe relative path, else ``None``."""
     if not rel or rel == MARKER_NAME:
         return None
-    posix = PurePosixPath(rel)
-    if (
-        posix.is_absolute()
-        or not posix.parts
-        or any(part in ("", ".", "..") for part in posix.parts)
-    ):
-        return None
-    candidate = root.joinpath(*posix.parts)
-    try:
-        candidate.relative_to(root)
-        resolved_root = root.resolve()
-    except (OSError, ValueError):
-        return None
-    if _has_symlink_ancestor(root, posix.parts):
-        return None
-    try:
-        candidate.parent.resolve().relative_to(resolved_root)
-    except (OSError, ValueError):
-        return None
-    return candidate
+    return resolve_safe_relative(root, rel)
 
 
 def _make_writable(path: Path) -> None:

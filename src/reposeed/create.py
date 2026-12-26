@@ -25,8 +25,8 @@ from reposeed.profiles import (
     PROFILES,
     Profile,
     UvAdd,
+    active_files,
     docker_context,
-    include_file,
     playwright_context,
     uses_docker,
     uses_playwright,
@@ -384,16 +384,7 @@ def _plan_files(
     profile: Profile, options: "Options", context: Mapping[str, str]
 ) -> list[_PlannedFile]:
     planned: list[_PlannedFile] = []
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         text = render(read_template(spec.template), context, source=spec.template)
         dest = render(spec.dest, context, source=spec.dest)
         planned.append(_PlannedFile(dest=dest, mode=spec.mode, text=text))
@@ -745,16 +736,7 @@ def _backup_known_files(
     """Back up pre-existing files that ``uv init`` or ``_write_files`` may modify."""
     for name in (".gitignore", "README.md", ".python-version"):
         tracker.backup(root / name)
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         tracker.backup(root / render(spec.dest, context, source=spec.dest))
 
 
