@@ -97,6 +97,8 @@ def test_help_documents_update_subcommand(capsys: pytest.CaptureFixture[str]) ->
     assert "[PATH]" in update_out
     assert "--dry-run" in update_out
     assert "--only" in update_out
+    assert "--exclude" in update_out
+    assert "--save-exclude" in update_out
     assert "--allow-dirty" in update_out
     assert "--force" in update_out
     assert "--conflict" in update_out
@@ -472,6 +474,227 @@ def test_update_docker_project_refreshes_dockerfile_and_pins(
     assert load_metadata(project).versions["DOCKER_UV"] == "99.0.0"
     assert main(["check", str(project)]) == 0
     assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_update_preserves_persistent_exclude_and_refreshes_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = replace(BASE, docker=True, exclude=("Dockerfile", ".github/workflows/ci.yml"))
+    project = _scaffold(tmp_path, options)
+
+    (project / "Dockerfile").write_text("# custom docker\n", encoding="utf-8")
+    (project / ".github/workflows/ci.yml").write_text("# custom ci\n", encoding="utf-8")
+    (project / "scripts/check.py").unlink()
+
+    meta_path = project / METADATA_FILE
+    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_data["reposeed_version"] = "0.1.0"
+    meta_path.write_text(json.dumps(meta_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "created  scripts/check.py" in out
+    assert f"refreshed  {METADATA_FILE}" in out
+    assert "Excluded files (2):" in out
+    assert "  Dockerfile" in out
+    assert "  .github/workflows/ci.yml" in out
+    assert uv_calls
+
+    # Excluded files must not be overwritten; missing managed files are recreated.
+    assert (project / "Dockerfile").read_text(encoding="utf-8") == "# custom docker\n"
+    assert (project / ".github/workflows/ci.yml").read_text(encoding="utf-8") == "# custom ci\n"
+    assert (project / "scripts/check.py").is_file()
+
+    # Metadata refreshes pins and version while preserving exclude.
+    refreshed = load_metadata(project)
+    assert refreshed.reposeed_version == reposeed.__version__
+    assert refreshed.versions["PY_RUFF"] == "9.9.9"
+    assert refreshed.exclude == ("Dockerfile", ".github/workflows/ci.yml")
+
+    assert main(["check", str(project)]) == 0
+
+
+def test_update_ephemeral_cli_exclude_is_partial_and_keeps_metadata_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    (project / "scripts/check.py").unlink()
+
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--exclude", ".editorconfig"]) == 0
+    out = capsys.readouterr().out
+    assert "created  scripts/check.py" in out
+    assert "kept unchanged (partial update with --exclude)" in out
+    assert "Excluded files (1):" in out
+    assert "  .editorconfig" in out
+    assert uv_calls == []
+
+    assert (project / ".editorconfig").read_text(encoding="utf-8") == "# custom editorconfig\n"
+    assert (project / "scripts/check.py").is_file()
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+
+def test_update_save_exclude_persists_patterns_and_refreshes_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, docker=True))
+    (project / "Dockerfile").write_text("# custom docker\n", encoding="utf-8")
+    capsys.readouterr()
+
+    # Dry-run previews persisting exclude without mutating .reposeed.json.
+    before = tree(project)
+    assert (
+        main(["update", str(project), "--exclude", "./Dockerfile", "--save-exclude", "--dry-run"])
+        == 0
+    )
+    dry_out = capsys.readouterr().out
+    assert "exclude: +Dockerfile" in dry_out
+    assert f"refresh  {METADATA_FILE}" in dry_out
+    assert "Excluded files (1):" in dry_out
+    assert tree(project) == before
+
+    # Apply persists Dockerfile into .reposeed.json even when no other drift exists.
+    assert main(["update", str(project), "--exclude", "./Dockerfile", "--save-exclude"]) == 0
+    out = capsys.readouterr().out
+    assert "exclude: +Dockerfile" in out
+    assert f"refreshed  {METADATA_FILE}" in out
+    assert load_metadata(project).exclude == ("Dockerfile",)
+    assert (project / "Dockerfile").read_text(encoding="utf-8") == "# custom docker\n"
+
+    # Subsequent check exits 0 automatically.
+    assert main(["check", str(project)]) == 0
+    capsys.readouterr()
+
+    # Adding another exclude merges without duplicating existing patterns and refreshes pins.
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+
+    assert (
+        main(
+            [
+                "update",
+                str(project),
+                "--exclude",
+                "Dockerfile",
+                "--exclude",
+                ".editorconfig",
+                "--save-exclude",
+            ]
+        )
+        == 0
+    )
+    refreshed = load_metadata(project)
+    assert refreshed.exclude == ("Dockerfile", ".editorconfig")
+    assert refreshed.versions["PY_RUFF"] == "9.9.9"
+    assert uv_calls
+
+
+def test_update_save_exclude_keeps_metadata_unchanged_on_conflict_and_rejects_invalid(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--exclude", ".editorconfig", "--save-exclude"]) == 1
+    out = capsys.readouterr().out
+    assert "conflict (skipped)  pyproject.toml" in out
+    assert "kept unchanged due to unresolved conflicts" in out
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+    # Invalid exclude pattern exits 2 with a clear error.
+    assert main(["update", str(project), "--exclude", "../outside", "--save-exclude"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "must not contain '..'" in captured.err
+
+
+def test_update_already_up_to_date_reports_excluded_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, exclude=(".editorconfig",)))
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert out == "Already up to date.\n\nExcluded files (1):\n  .editorconfig\n"
+
+
+def test_update_save_exclude_with_schema_v2_and_option_override(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    ci_path = project / ".github/workflows/ci.yml"
+    custom_ci = ci_path.read_text(encoding="utf-8") + "\n# local workflow\n"
+    ci_path.write_text(custom_ci, encoding="utf-8")
+    capsys.readouterr()
+
+    assert (
+        main(
+            [
+                "update",
+                str(project),
+                "--exclude",
+                ".github/workflows/ci.yml",
+                "--save-exclude",
+                "--no-github-actions",
+                "--python",
+                "3.13",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "exclude: +.github/workflows/ci.yml" in out
+    assert "options.python: 3.12 -> 3.13" in out
+    assert "options.no_github_actions: false -> true" in out
+    assert "deleted  .github/workflows/ci.yml" not in out
+    assert ci_path.read_text(encoding="utf-8") == custom_ci
+
+    meta = load_metadata(project)
+    assert meta.schema_version == 2
+    assert meta.exclude == (".github/workflows/ci.yml",)
+    assert meta.options.python == "3.13"
+    assert meta.options.no_github_actions is True
+    assert ".editorconfig" in meta.files
 
 
 @pytest.mark.parametrize(

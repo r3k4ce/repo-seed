@@ -345,6 +345,7 @@ def test_subcommand_help(capsys: pytest.CaptureFixture[str], subcommand: str) ->
     out = capsys.readouterr().out
     assert f"reposeed {subcommand}" in out
     assert "--only" in out
+    assert "--exclude" in out
 
 
 def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
@@ -470,6 +471,133 @@ def test_inspect_works_under_symlinked_root_ancestor(
 
     assert main(["diff", str(linked_project)]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_check_and_diff_respect_persistent_metadata_exclude(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = replace(
+        BASE,
+        docker=True,
+        exclude=("Dockerfile", "scripts/", ".github/workflows/*.yml"),
+    )
+    project = _scaffold(tmp_path, options)
+    (project / "Dockerfile").write_text("# custom docker\n", encoding="utf-8")
+    (project / "scripts/check.py").write_text("# custom script\n", encoding="utf-8")
+    (project / ".github/workflows/ci.yml").write_text("# custom ci\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["check", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("No drift detected.\n")
+    assert "Excluded files (" in out
+    assert "  Dockerfile" in out
+    assert "  scripts/check.py" in out
+    assert "  .github/workflows/ci.yml" in out
+
+    assert main(["diff", str(project)]) == 0
+    assert capsys.readouterr().out == ""
+
+    # Editing a non-excluded managed file still fails check and still lists excluded files.
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    assert main(["check", str(project)]) == 1
+    out = capsys.readouterr().out
+    assert ".editorconfig (modified)" in out
+    assert "Dockerfile" in out
+    assert "Excluded files (" in out
+
+    assert main(["diff", str(project)]) == 0
+    diff_out = capsys.readouterr().out
+    assert "--- a/.editorconfig" in diff_out
+    assert "--- a/Dockerfile" not in diff_out
+    assert "--- a/scripts/check.py" not in diff_out
+    assert "--- a/.github/workflows/ci.yml" not in diff_out
+
+
+def test_check_and_diff_cli_exclude_and_precedence_over_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# custom check\n", encoding="utf-8")
+    (project / "scripts/fix.py").write_text("# custom fix\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
+    capsys.readouterr()
+
+    # Repeatable CLI --exclude ignores matching files without modifying .reposeed.json.
+    meta_before = (project / METADATA_FILE).read_bytes()
+    assert (
+        main(
+            [
+                "check",
+                str(project),
+                "--exclude",
+                r"scripts\*.py",
+                "--exclude",
+                "./.editorconfig",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "No drift detected." in out
+    assert "  scripts/check.py" in out
+    assert "  scripts/fix.py" in out
+    assert "  .editorconfig" in out
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+    # Exclusion takes precedence over --only when a file matches both.
+    assert (
+        main(
+            [
+                "check",
+                str(project),
+                "--only",
+                "scripts/",
+                "--exclude",
+                "scripts/check.py",
+            ]
+        )
+        == 1
+    )
+    out = capsys.readouterr().out
+    assert "scripts/fix.py (modified)" in out
+    assert "scripts/check.py (modified)" not in out
+    assert "Excluded files (1):" in out
+    assert "  scripts/check.py" in out
+
+    # Excluding all files matched by --only exits 0.
+    assert (
+        main(
+            [
+                "check",
+                str(project),
+                "--only",
+                "scripts/check.py",
+                "--exclude",
+                "scripts/",
+            ]
+        )
+        == 0
+    )
+    assert "No drift detected." in capsys.readouterr().out
+
+    # Diff with --only and --exclude omits excluded files.
+    assert (
+        main(
+            [
+                "diff",
+                str(project),
+                "--only",
+                "scripts/",
+                "--exclude",
+                "scripts/check.py",
+            ]
+        )
+        == 0
+    )
+    diff_out = capsys.readouterr().out
+    assert "--- a/scripts/fix.py" in diff_out
+    assert "scripts/check.py" not in diff_out
 
 
 @pytest.mark.parametrize(

@@ -293,6 +293,64 @@ def test_load_metadata_allows_symlinked_root_ancestor(tmp_path: Path) -> None:
     assert metadata.profile == "base"
 
 
+def test_metadata_exclude_omitted_when_empty_and_persisted_when_set(tmp_path: Path) -> None:
+    default_project = _scaffold(tmp_path / "default", BASE)
+    default_raw = json.loads((default_project / METADATA_FILE).read_text(encoding="utf-8"))
+    assert "exclude" not in default_raw
+    assert load_metadata(default_project).exclude == ()
+
+    excluded_options = replace(
+        BASE,
+        exclude=("./Dockerfile", r".github\workflows\ci.yml", "scripts/", "Dockerfile"),
+    )
+    excluded_project = _scaffold(tmp_path / "excluded", excluded_options)
+    excluded_raw = json.loads((excluded_project / METADATA_FILE).read_text(encoding="utf-8"))
+    assert excluded_raw["exclude"] == ["Dockerfile", ".github/workflows/ci.yml", "scripts"]
+
+    loaded = load_metadata(excluded_project)
+    assert loaded.exclude == ("Dockerfile", ".github/workflows/ci.yml", "scripts")
+
+
+def test_load_metadata_accepts_empty_and_normalizes_exclude(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty-exclude"
+    empty_dir.mkdir()
+    payload = _valid_payload()
+    payload["exclude"] = []
+    (empty_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    assert load_metadata(empty_dir).exclude == ()
+
+    norm_dir = tmp_path / "norm-exclude"
+    norm_dir.mkdir()
+    payload = _valid_payload()
+    payload["exclude"] = ["./README.md", r"scripts\*.py", "README.md"]
+    (norm_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    assert load_metadata(norm_dir).exclude == ("README.md", "scripts/*.py")
+
+
+@pytest.mark.parametrize(
+    ("bad_exclude", "pattern"),
+    [
+        ("Dockerfile", "'exclude' must be a list"),
+        ({"Dockerfile": True}, "'exclude' must be a list"),
+        ([123], "'exclude' entries must be non-empty strings"),
+        ([""], "'exclude' entries must be non-empty strings"),
+        (["   "], "'exclude' entries must be non-empty strings"),
+        (["./"], "'exclude' entries must be non-empty strings"),
+        (["../secret.txt"], "must not contain '\\.\\.'"),
+        (["scripts/../.env"], "must not contain '\\.\\.'"),
+        ([".."], "must not contain '\\.\\.'"),
+    ],
+)
+def test_load_metadata_rejects_invalid_exclude(
+    tmp_path: Path, bad_exclude: object, pattern: str
+) -> None:
+    payload = _valid_payload()
+    payload["exclude"] = bad_exclude
+    (tmp_path / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(MetadataError, match=pattern):
+        load_metadata(tmp_path)
+
+
 def test_load_metadata_v1_backward_compatible_and_v2_validates_baselines(tmp_path: Path) -> None:
     v1_dir = tmp_path / "v1"
     v1_dir.mkdir()

@@ -1222,6 +1222,44 @@ def test_main_reports_config_errors_before_scaffolding(
     assert "Traceback" not in captured.err
 
 
+def test_main_exclude_flag_normalizes_and_skips_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_tty(monkeypatch, stdin=True, stdout=True)
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_input(_prompt: str = "") -> str:
+        raise AssertionError("input must not be called")
+
+    monkeypatch.setattr("builtins.input", unexpected_input)
+
+    seen: list[Options] = []
+    monkeypatch.setattr(reposeed.create, "create", lambda options, _r, _c, _h: seen.append(options))
+
+    assert main(["--defaults", "--exclude", "./Dockerfile", "--exclude", r"scripts\*.py"]) == 0
+    assert seen[0].exclude == ("Dockerfile", "scripts/*.py")
+
+
+@pytest.mark.parametrize("bad_pattern", ["", "   ", "../secret.txt"])
+def test_main_rejects_invalid_exclude_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_pattern: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_create(options: Options, runner: object, cwd: Path, home: Path) -> None:
+        raise AssertionError("create must not run")
+
+    monkeypatch.setattr(reposeed.create, "create", unexpected_create)
+
+    assert main(["--exclude", bad_pattern]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: ")
+
+
 def test_main_tty_target_opens_wizard_with_target_name_prefilled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

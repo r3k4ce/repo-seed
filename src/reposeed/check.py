@@ -15,6 +15,7 @@ from reposeed.metadata import (
     Metadata,
     decode_baseline,
     load_metadata,
+    normalize_pattern,
     normalize_write_text,
     profile_versions,
     read_contained_bytes,
@@ -62,34 +63,34 @@ class CheckReport:
     current_version: str
     pin_deltas: tuple[PinDelta, ...]
     file_drifts: tuple[FileDrift, ...]
+    excluded_files: tuple[str, ...] = ()
 
     @property
     def has_drift(self) -> bool:
         return bool(self.pin_deltas or self.file_drifts)
 
 
-def _normalize_pattern(pattern: str) -> str:
-    cleaned = pattern.replace("\\", "/").strip()
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.rstrip("/")
+def _matches_pattern(rel_path: str, raw_pattern: str) -> bool:
+    pattern = normalize_pattern(raw_pattern)
+    if not pattern:
+        return False
+    return (
+        rel_path == pattern
+        or rel_path.startswith(f"{pattern}/")
+        or fnmatch.fnmatch(rel_path, pattern)
+    )
+
+
+def matches_any(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Return True if ``rel_path`` matches any pattern in ``patterns``."""
+    return any(_matches_pattern(rel_path, raw) for raw in patterns)
 
 
 def matches_only(rel_path: str, patterns: Sequence[str]) -> bool:
     """Return True if ``rel_path`` matches any ``--only`` pattern (or if none were given)."""
     if not patterns:
         return True
-    for raw in patterns:
-        pattern = _normalize_pattern(raw)
-        if not pattern:
-            continue
-        if (
-            rel_path == pattern
-            or rel_path.startswith(f"{pattern}/")
-            or fnmatch.fnmatch(rel_path, pattern)
-        ):
-            return True
-    return False
+    return matches_any(rel_path, patterns)
 
 
 def _contains_block(actual: str, expected_block: str) -> bool:
@@ -241,6 +242,7 @@ def inspect_repo(
     root: Path,
     *,
     only: Sequence[str] = (),
+    exclude: Sequence[str] = (),
     target_options: Options | None = None,
     include_starter: bool = False,
 ) -> CheckReport:
@@ -250,6 +252,7 @@ def inspect_repo(
     profile = PROFILES[metadata.profile]
     options = metadata.options if target_options is None else target_options
     current_versions = bundled_versions()
+    effective_exclude = (*metadata.exclude, *exclude)
 
     pin_deltas = (
         []
@@ -289,8 +292,12 @@ def inspect_repo(
         )
 
     file_drifts: list[FileDrift] = []
+    excluded_files: list[str] = []
     for spec, rel_path in eligible:
         if not matches_only(rel_path, only):
+            continue
+        if matches_any(rel_path, effective_exclude):
+            excluded_files.append(rel_path)
             continue
         template_text = read_template(spec.template)
         rendered = render(template_text, context, source=spec.template)
@@ -307,6 +314,7 @@ def inspect_repo(
         current_version=__version__,
         pin_deltas=tuple(pin_deltas),
         file_drifts=tuple(file_drifts),
+        excluded_files=tuple(excluded_files),
     )
 
 
@@ -326,12 +334,23 @@ def _format_pin_table(pin_deltas: Sequence[PinDelta]) -> str:
     return "\n".join(lines)
 
 
+def format_excluded_lines(excluded_files: Sequence[str]) -> list[str]:
+    """Format an excluded managed-files summary block when ``excluded_files`` is non-empty."""
+    if not excluded_files:
+        return []
+    lines = ["", f"Excluded files ({len(excluded_files)}):"]
+    lines.extend(f"  {path}" for path in excluded_files)
+    return lines
+
+
 def format_check_report(report: CheckReport) -> str:
     """Format a human-readable summary for ``reposeed check``."""
     if not report.has_drift:
-        return "No drift detected."
+        lines = ["No drift detected."]
+        lines.extend(format_excluded_lines(report.excluded_files))
+        return "\n".join(lines)
 
-    lines: list[str] = [
+    lines = [
         f"Drift detected (profile: {report.metadata.profile}, "
         f"recorded: {report.metadata.reposeed_version}, current: {report.current_version}):"
     ]
@@ -355,6 +374,7 @@ def format_check_report(report: CheckReport) -> str:
                 label = "modified"
             lines.append(f"  {drift.path} ({label})")
 
+    lines.extend(format_excluded_lines(report.excluded_files))
     return "\n".join(lines)
 
 
@@ -405,10 +425,11 @@ def run_check(
     root: Path,
     *,
     only: Sequence[str] = (),
+    exclude: Sequence[str] = (),
     include_starter: bool = False,
 ) -> int:
     """Execute ``reposeed check`` and return exit status 0 (clean) or 1 (drift)."""
-    report = inspect_repo(root, only=only, include_starter=include_starter)
+    report = inspect_repo(root, only=only, exclude=exclude, include_starter=include_starter)
     print(format_check_report(report))
     return 1 if report.has_drift else 0
 
@@ -417,10 +438,11 @@ def run_diff(
     root: Path,
     *,
     only: Sequence[str] = (),
+    exclude: Sequence[str] = (),
     include_starter: bool = False,
 ) -> int:
     """Execute ``reposeed diff`` and return exit status 0."""
-    report = inspect_repo(root, only=only, include_starter=include_starter)
+    report = inspect_repo(root, only=only, exclude=exclude, include_starter=include_starter)
     output = format_diff_report(report)
     if output:
         print(output)

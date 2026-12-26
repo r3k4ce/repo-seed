@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import reposeed.check
-from reposeed.check import CheckReport, FileDrift, matches_only
+from reposeed.check import CheckReport, FileDrift, format_excluded_lines, matches_any, matches_only
 from reposeed.config import PYTHON_VERSION_RE
 from reposeed.create import build_context
 from reposeed.merge import format_reject_patch, merge_three_way
@@ -17,6 +17,7 @@ from reposeed.metadata import (
     SCHEMA_VERSION,
     Metadata,
     delete_contained_file,
+    normalize_exclude_patterns,
     normalize_write_text,
     profile_file_baselines,
     profile_versions,
@@ -51,6 +52,8 @@ class UpdateOptions:
     """Options controlling ``reposeed update`` behavior."""
 
     only: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    save_exclude: bool = False
     dry_run: bool = False
     allow_dirty: bool = False
     force: bool = False
@@ -132,6 +135,9 @@ class UpdatePlan:
     sync_deps: bool = True
     skipped_uv_pins: tuple[str, ...] = ()
     target_versions: Mapping[str, str] = field(default_factory=_empty_versions)
+    persisted_exclude: tuple[str, ...] = ()
+    added_exclude: tuple[str, ...] = ()
+    partial_flags: tuple[str, ...] = ()
 
     @property
     def conflicts(self) -> tuple[FileAction, ...]:
@@ -332,15 +338,11 @@ def _active_specs_by_path(
 
 def _plan_deactivated_actions(
     root_real: Path,
-    recorded_specs: Mapping[str, FileSpec],
-    current_specs: Mapping[str, FileSpec],
+    deactivated_specs: Mapping[str, FileSpec],
     recorded_context: Mapping[str, str],
-    only: Sequence[str],
 ) -> list[FileAction]:
     actions: list[FileAction] = []
-    for rel_path, spec in recorded_specs.items():
-        if rel_path in current_specs or not matches_only(rel_path, only):
-            continue
+    for rel_path, spec in deactivated_specs.items():
         raw_bytes = read_contained_bytes(root_real, rel_path)
         if raw_bytes is None:
             continue
@@ -519,7 +521,8 @@ def _plan_uv_syncs(
     changed_uv_pins = tuple(sorted(changed_keys & uv_add_pins))
     target_versions = dict(current_versions)
 
-    if options.only or not changed_uv_pins:
+    is_partial = bool(options.only) or bool(options.exclude and not options.save_exclude)
+    if is_partial or not changed_uv_pins:
         return (), (), target_versions
 
     if not options.sync_deps:
@@ -543,15 +546,32 @@ def _plan_uv_syncs(
     return tuple(commands), (), target_versions
 
 
+def _resolve_persisted_exclude(
+    existing: tuple[str, ...],
+    cli_exclude: Sequence[str],
+    *,
+    save_exclude: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if not save_exclude or not cli_exclude:
+        return existing, ()
+    normalized_cli = normalize_exclude_patterns(cli_exclude, source="--exclude")
+    merged = normalize_exclude_patterns((*existing, *normalized_cli), source="--exclude")
+    added = tuple(pattern for pattern in merged if pattern not in existing)
+    return merged, added
+
+
 def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
     """Compute planned file updates, conflicts, pin syncs, and metadata refresh for ``root``."""
     opts = options or UpdateOptions()
     if opts.target_options is not None and opts.target_options.profile in PROFILES:
         _validate_target_options(PROFILES[opts.target_options.profile], opts.target_options)
+    if opts.save_exclude and opts.exclude:
+        normalize_exclude_patterns(opts.exclude, source="--exclude")
 
     report = reposeed.check.inspect_repo(
         root,
         only=opts.only,
+        exclude=opts.exclude,
         target_options=opts.target_options,
         include_starter=opts.force,
     )
@@ -578,18 +598,32 @@ def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
         )
         for drift in report.file_drifts
     ]
+    effective_exclude = (*metadata.exclude, *opts.exclude)
+    deactivated_specs = {
+        rel_path: spec
+        for rel_path, spec in recorded_specs.items()
+        if rel_path not in current_specs
+        and matches_only(rel_path, opts.only)
+        and not matches_any(rel_path, effective_exclude)
+    }
     deactivated_actions = _plan_deactivated_actions(
         root.resolve(strict=True),
-        recorded_specs,
-        current_specs,
+        deactivated_specs,
         recorded_context,
-        opts.only,
     )
     actions = (*drift_actions, *deactivated_actions)
 
+    persisted_exclude, added_exclude = _resolve_persisted_exclude(
+        metadata.exclude, opts.exclude, save_exclude=opts.save_exclude
+    )
     option_deltas = _compute_option_deltas(profile, metadata.options, effective_options)
     has_conflicts = any(action.kind == "conflict" for action in actions)
-    partial = bool(opts.only)
+    partial_flags: list[str] = []
+    if opts.only:
+        partial_flags.append("--only")
+    if opts.exclude and not opts.save_exclude:
+        partial_flags.append("--exclude")
+    partial = bool(partial_flags)
     uv_syncs, skipped_uv_pins, target_versions = _plan_uv_syncs(
         profile,
         report,
@@ -608,6 +642,7 @@ def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
         or metadata.reposeed_version != report.current_version
         or metadata.schema_version != SCHEMA_VERSION
         or target_baselines != metadata.files
+        or added_exclude
     )
     refresh_metadata = not partial and not has_conflicts and metadata_changed
     return UpdatePlan(
@@ -621,6 +656,9 @@ def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
         sync_deps=opts.sync_deps,
         skipped_uv_pins=skipped_uv_pins,
         target_versions=target_versions,
+        persisted_exclude=persisted_exclude,
+        added_exclude=added_exclude,
+        partial_flags=tuple(partial_flags),
     )
 
 
@@ -658,7 +696,7 @@ def apply_update(root: Path, plan: UpdatePlan) -> None:
         write_metadata(
             root,
             profile,
-            plan.target_options,
+            replace(plan.target_options, exclude=plan.persisted_exclude),
             versions_to_record,
             context=current_context,
         )
@@ -725,13 +763,17 @@ def _format_metadata_lines(plan: UpdatePlan, *, dry_run: bool) -> list[str]:
             recorded = delta.recorded or "<none>"
             current = delta.current or "<removed>"
             lines.append(f"  {delta.key}: {recorded} -> {current}")
+        lines.extend(f"  exclude: +{pattern}" for pattern in plan.added_exclude)
         lines.append(f"  {verb}  {METADATA_FILE}")
     elif plan.conflicts and not plan.partial:
         lines.append("")
         lines.append(f"Metadata ({METADATA_FILE}): kept unchanged due to unresolved conflicts.")
     elif plan.partial and plan.actions:
+        flag_desc = "/".join(plan.partial_flags) if plan.partial_flags else "--only"
         lines.append("")
-        lines.append(f"Metadata ({METADATA_FILE}): kept unchanged (partial update with --only).")
+        lines.append(
+            f"Metadata ({METADATA_FILE}): kept unchanged (partial update with {flag_desc})."
+        )
     return lines
 
 
@@ -770,7 +812,9 @@ def _dependency_reminder(plan: UpdatePlan) -> str | None:
 def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
     """Format a human-readable summary of planned or applied updates."""
     if not (plan.actions or plan.uv_syncs or plan.refresh_metadata or plan.skipped_uv_pins):
-        return "Already up to date."
+        lines = ["Already up to date."]
+        lines.extend(format_excluded_lines(plan.report.excluded_files))
+        return "\n".join(lines)
 
     lines: list[str] = []
     if dry_run:
@@ -790,6 +834,7 @@ def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
 
     lines.extend(_format_uv_sync_lines(plan, dry_run=dry_run))
     lines.extend(_format_metadata_lines(plan, dry_run=dry_run))
+    lines.extend(format_excluded_lines(plan.report.excluded_files))
 
     if plan.conflicts:
         count = len(plan.conflicts)

@@ -7,6 +7,7 @@ See the README for the current project description and usage.
 
 ### Added
 
+- **Persistent exclude patterns**: Optional `exclude` list in `.reposeed.json` (omitted when empty) plus repeatable `--exclude PATTERN` flags on `reposeed`, `reposeed check`, `reposeed diff`, and `reposeed update`, and `--save-exclude` on `reposeed update` to persist CLI exclusions while refreshing metadata pins and version.
 - **Ownership tiers (`managed` vs `starter`)**: `FileSpec.ownership` marks starter source files, starter tests, `README.md`, `CHANGELOG.md`, `AGENTS.md`, `frontend/package.json`, `frontend/index.html`, and `frontend/src/api/schema.d.ts` as `starter` across all four profiles (`base`, `desktop`, `web`, `game`). Default `reposeed check`, `reposeed diff`, and `reposeed update` skip `starter` files unless explicitly opted in with `--only` + `--force`.
 - **Schema v2 `.reposeed.json` per-file baselines**: stores normalized LF SHA-256 hashes and zlib-compressed base64 baseline snapshots for all active managed write-mode files, while maintaining backward compatibility with `schema_version = 1` repositories.
 - **Three-way merge and conflict modes for `reposeed update`**: preserves local-only edits when upstream did not change, performs a 3-way merge across `(baseline, actual, expected)` via `git merge-file -p` with a pure-Python `difflib.SequenceMatcher` fallback when both sides changed, and adds `--conflict {inline,rej,skip}` (default `inline`), `--force`, and `--dry-run` previews (`create`, `overwrite`, `merge`, `keep`, `conflict`).
