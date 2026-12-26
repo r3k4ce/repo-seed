@@ -22,7 +22,7 @@ from reposeed.profiles import (
     PROFILES,
     FileSpec,
     Profile,
-    include_file,
+    active_files,
     uses_docker,
     uses_playwright,
 )
@@ -256,17 +256,8 @@ def _active_specs_by_path(
     options: "Options",
     context: Mapping[str, str],
 ) -> dict[str, FileSpec]:
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
     specs: dict[str, FileSpec] = {}
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         rel_path = render(spec.dest, context, source=spec.dest)
         specs[rel_path] = spec
     return specs

@@ -12,7 +12,7 @@ from typing import cast
 
 from reposeed import __version__
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
-from reposeed.profiles import PROFILES, Profile, include_file, uses_docker, uses_playwright
+from reposeed.profiles import PROFILES, Profile, active_files, uses_playwright
 from reposeed.render import read_template, write_file
 from reposeed.versions import VersionsError
 
@@ -124,20 +124,11 @@ def profile_versions(
     keys: set[str] = {"UV_MIN"}
     if profile.needs_node:
         keys.add("NODE_MIN")
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    if playwright_enabled:
+    if uses_playwright(profile, options.playwright):
         keys.add("NPM_PLAYWRIGHT_TEST")
     for add in profile.uv_adds:
         keys.update(add.pins)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         for text in (read_template(spec.template), spec.dest):
             keys.update(_PIN_TOKEN.findall(text))
 
