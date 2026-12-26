@@ -208,15 +208,22 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Scaffold into a non-empty directory without overwriting pre-existing files.",
     )
-    parser.add_argument(
+    prompt_group = parser.add_mutually_exclusive_group()
+    prompt_group.add_argument(
         "--defaults",
         action="store_true",
         help="Use default options without interactive prompts.",
     )
-    parser.add_argument(
+    prompt_group.add_argument(
         "--no-input",
         action="store_true",
         help="Disable interactive prompts and use default options.",
+    )
+    prompt_group.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Force the interactive setup wizard for all options (requires a terminal).",
     )
     parser.add_argument(
         "--dry-run",
@@ -298,30 +305,52 @@ def _options_from_namespace(
     )
 
 
-def _should_prompt(namespace: argparse.Namespace) -> bool:
+def _explicit_fields(namespace: argparse.Namespace) -> frozenset[str]:
+    candidates = (
+        ("name", namespace.name is not None),
+        ("profile", namespace.profile is not None),
+        ("python", namespace.python is not None),
+        ("type_mode", namespace.type_mode is not None),
+        ("version_format", namespace.version_format is not None),
+        ("no_git", namespace.no_git is not None),
+        ("no_install_hooks", namespace.no_install_hooks is not None),
+        ("no_github_actions", namespace.no_github_actions is not None),
+        ("playwright", namespace.playwright is not None),
+        ("docker", namespace.docker is not None),
+    )
+    return frozenset(field for field, supplied in candidates if supplied)
+
+
+def _promptable_fields(options: Options, explicit_fields: frozenset[str]) -> frozenset[str]:
+    fields = {
+        "name",
+        "profile",
+        "python",
+        "type_mode",
+        "version_format",
+        "no_git",
+        "no_github_actions",
+    }
+    if not ("no_git" in explicit_fields and options.no_git):
+        fields.add("no_install_hooks")
+    profile_spec = PROFILES[options.profile]
+    if profile_spec.needs_node:
+        fields.add("playwright")
+    if profile_spec.supports_docker:
+        fields.add("docker")
+    return frozenset(fields)
+
+
+def _should_prompt(
+    namespace: argparse.Namespace,
+    options: Options,
+    explicit_fields: frozenset[str],
+) -> bool:
     if namespace.defaults or namespace.no_input:
         return False
-    return not any(
-        (
-            namespace.target is not None,
-            namespace.name is not None,
-            namespace.python is not None,
-            namespace.type_mode is not None,
-            namespace.version_format is not None,
-            namespace.profile is not None,
-            namespace.no_git is not None,
-            namespace.no_install_hooks is not None,
-            namespace.no_github_actions is not None,
-            namespace.playwright is not None,
-            namespace.docker is not None,
-            namespace.config is not None,
-            namespace.no_config,
-            namespace.keep_on_error,
-            namespace.force,
-            namespace.skip_if_exists,
-            namespace.dry_run,
-        )
-    )
+    if namespace.interactive:
+        return True
+    return not (_promptable_fields(options, explicit_fields) <= explicit_fields)
 
 
 def _is_interactive() -> bool:
@@ -760,6 +789,28 @@ def _run_create(options: Options, cwd: Path, home: Path) -> int:
     return 0
 
 
+def _run_interactive_prompt(
+    namespace: argparse.Namespace,
+    options: Options,
+    explicit_fields: frozenset[str],
+    cwd: Path,
+    home: Path,
+) -> Options | None:
+    from reposeed.create import validate_profile_tools, validate_target_folder, validate_uv
+
+    runner = SubprocessRunner()
+    validate_target_folder(options, cwd, home)
+    versions = validate_uv(runner)
+    skip_fields = frozenset[str]() if namespace.interactive else explicit_fields
+    return prompt_options(
+        options,
+        TYPE_MODES,
+        VERSION_FORMATS,
+        skip_fields=skip_fields,
+        check_profile_tools=lambda spec: validate_profile_tools(spec, runner, versions),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] in ("check", "diff"):
@@ -774,8 +825,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         namespace = _parser().parse_args(raw_args)
         cwd, home = Path.cwd(), Path.home()
         options = _options_from_namespace(namespace, cwd, home=home)
-        if _should_prompt(namespace) and _is_interactive():
-            prompted = prompt_options(options, TYPE_MODES, VERSION_FORMATS)
+        if namespace.interactive and not _is_interactive():
+            return _fail(2, SetupError("-i/--interactive requires an interactive terminal (TTY)."))
+        explicit_fields = _explicit_fields(namespace)
+        if _should_prompt(namespace, options, explicit_fields) and _is_interactive():
+            prompted = _run_interactive_prompt(namespace, options, explicit_fields, cwd, home)
             if prompted is None:
                 print("Aborted.")
                 return 130
@@ -784,7 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except ConfigError as error:
         return _fail(2, error)
-    except OSError as error:
+    except (SetupError, VersionsError, OSError) as error:
         return _fail(1, error)
 
     return _run_create(options, cwd, home)

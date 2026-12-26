@@ -375,8 +375,8 @@ def test_cli_link_interactive_confirm_abort_and_edit(
     answers_edit = iter(
         [
             "e",  # enter edit mode
-            "edited-name",  # project name
             "desktop",  # profile
+            "edited-name",  # project name
             "3.13",  # python version
             "standard",  # pyright type mode
             "0.0",  # version format

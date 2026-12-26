@@ -1,21 +1,18 @@
 """Interactive terminal setup wizard using only the Python standard library."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from reposeed.config import PYTHON_VERSION_RE
+from reposeed.naming import DEFAULT_PROJECT_NAME
 from reposeed.profiles import PROFILES, Profile, uses_docker, uses_playwright
+from reposeed.tools import SetupError
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
 
 _PYTHON_VERSION_RE = PYTHON_VERSION_RE
-
-
-def _prompt_text(label: str, default: str) -> str:
-    raw = input(f"{label} [{default}]: ").strip()
-    return raw if raw else default
 
 
 def _prompt_choice(label: str, choices: Sequence[str], default: str) -> str:
@@ -29,6 +26,62 @@ def _prompt_choice(label: str, choices: Sequence[str], default: str) -> str:
         if chosen is not None:
             return chosen
         print(f"Invalid choice '{raw}'. Choose one of: {', '.join(choices)}.")
+
+
+def _prompt_profile(
+    defaults: "Options",
+    skip: Collection[str],
+    check_profile_tools: Callable[[Profile], None] | None,
+) -> tuple[str, Profile]:
+    if "profile" in skip:
+        profile = defaults.profile
+        profile_spec = PROFILES[profile]
+        if check_profile_tools is not None:
+            check_profile_tools(profile_spec)
+        return profile, profile_spec
+
+    print("\nAvailable profiles:")
+    width = max(len(profile_name) for profile_name in PROFILES)
+    for profile_name, spec in PROFILES.items():
+        print(f"  {profile_name:<{width}}  {spec.summary}")
+
+    while True:
+        profile = _prompt_choice("Profile", tuple(PROFILES), defaults.profile)
+        profile_spec = PROFILES[profile]
+        if check_profile_tools is not None:
+            try:
+                check_profile_tools(profile_spec)
+            except SetupError as error:
+                print(error)
+                continue
+        return profile, profile_spec
+
+
+def _prompt_project_name(
+    defaults: "Options",
+    profile_spec: Profile,
+    skip: Collection[str],
+) -> tuple[str, bool, bool]:
+    if "name" in skip:
+        return defaults.name, defaults.name_from_cwd, False
+
+    from reposeed.create import validate_project_name
+
+    while True:
+        raw = input(f"Project name [{defaults.name}]: ").strip()
+        candidate = raw if raw else defaults.name
+        candidate_from_cwd = False if raw else defaults.name_from_cwd
+        try:
+            _resolved, used_default_name = validate_project_name(
+                candidate,
+                profile_spec,
+                allow_default_fallback=candidate_from_cwd,
+                interactive=True,
+            )
+        except SetupError as error:
+            print(error)
+            continue
+        return candidate, candidate_from_cwd, used_default_name
 
 
 def _prompt_python(default: str) -> str:
@@ -58,15 +111,49 @@ def _format_bool(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def _print_summary(chosen: "Options", profile_spec: Profile, *, title: str = "Summary:") -> None:
+def _prompt_optional_features(
+    defaults: "Options",
+    profile_spec: Profile,
+    skip: Collection[str],
+) -> tuple[bool | None, bool | None]:
+    playwright: bool | None = defaults.playwright if profile_spec.needs_node else None
+    if profile_spec.needs_node and "playwright" not in skip:
+        playwright = _prompt_bool(
+            "Add Playwright E2E tests?",
+            default=uses_playwright(profile_spec, defaults.playwright),
+        )
+    docker: bool | None = defaults.docker if profile_spec.supports_docker else None
+    if profile_spec.supports_docker and "docker" not in skip:
+        docker = _prompt_bool(
+            "Add Docker support?",
+            default=uses_docker(profile_spec, defaults.docker),
+        )
+    return playwright, docker
+
+
+def _print_summary(
+    chosen: "Options",
+    profile_spec: Profile,
+    *,
+    title: str = "Summary:",
+    used_default_name: bool = False,
+) -> None:
     print(f"\n{title}")
-    print(f"  Project name:   {chosen.name}")
+    display_name = (
+        f'{DEFAULT_PROJECT_NAME} (fallback for "{chosen.name}")'
+        if used_default_name
+        else chosen.name
+    )
+    print(f"  Project name:   {display_name}")
     print(f"  Profile:        {chosen.profile}")
     print(f"  Python version: {chosen.python}")
     print(f"  Pyright mode:   {chosen.type_mode}")
     print(f"  Version format: {chosen.version_format}")
     print(f"  Git init:       {_format_bool(not chosen.no_git)}")
-    print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
+    if chosen.no_git:
+        print("  Pre-commit:     skipped (git disabled)")
+    else:
+        print(f"  Pre-commit:     {_format_bool(not chosen.no_install_hooks)}")
     print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
     if profile_spec.needs_node and chosen.playwright is not None:
         print(f"  Playwright E2E: {_format_bool(chosen.playwright)}")
@@ -78,41 +165,51 @@ def _collect_options(
     defaults: "Options",
     type_modes: Sequence[str],
     version_formats: Sequence[str],
-) -> "Options":
-    name = _prompt_text("Project name", defaults.name)
-
-    print("\nAvailable profiles:")
-    width = max(len(profile_name) for profile_name in PROFILES)
-    for profile_name, spec in PROFILES.items():
-        print(f"  {profile_name:<{width}}  {spec.summary}")
-
-    profile = _prompt_choice("Profile", tuple(PROFILES), defaults.profile)
-    python = _prompt_python(defaults.python)
-    type_mode = _prompt_choice("Pyright type mode", type_modes, defaults.type_mode)
-    version_format = _prompt_choice("Version format", version_formats, defaults.version_format)
-
-    use_git = _prompt_bool("Initialize git repository?", default=not defaults.no_git)
-    install_hooks = _prompt_bool("Install pre-commit hooks?", default=not defaults.no_install_hooks)
-    github_actions = _prompt_bool(
-        "Generate GitHub Actions workflow?", default=not defaults.no_github_actions
+    *,
+    skip_fields: Collection[str] = (),
+    check_profile_tools: Callable[[Profile], None] | None = None,
+) -> tuple["Options", bool]:
+    skip = frozenset(skip_fields)
+    profile, profile_spec = _prompt_profile(defaults, skip, check_profile_tools)
+    name, name_from_cwd, used_default_name = _prompt_project_name(defaults, profile_spec, skip)
+    python = defaults.python if "python" in skip else _prompt_python(defaults.python)
+    type_mode = (
+        defaults.type_mode
+        if "type_mode" in skip
+        else _prompt_choice("Pyright type mode", type_modes, defaults.type_mode)
     )
-    profile_spec = PROFILES[profile]
-    playwright: bool | None = defaults.playwright if profile_spec.needs_node else None
-    if profile_spec.needs_node:
-        playwright = _prompt_bool(
-            "Add Playwright E2E tests?",
-            default=uses_playwright(profile_spec, defaults.playwright),
-        )
-    docker: bool | None = defaults.docker if profile_spec.supports_docker else None
-    if profile_spec.supports_docker:
-        docker = _prompt_bool(
-            "Add Docker support?",
-            default=uses_docker(profile_spec, defaults.docker),
-        )
+    version_format = (
+        defaults.version_format
+        if "version_format" in skip
+        else _prompt_choice("Version format", version_formats, defaults.version_format)
+    )
 
-    return replace(
+    use_git = (
+        not defaults.no_git
+        if "no_git" in skip
+        else _prompt_bool("Initialize git repository?", default=not defaults.no_git)
+    )
+    if not use_git:
+        install_hooks = False
+    elif "no_install_hooks" in skip:
+        install_hooks = not defaults.no_install_hooks
+    else:
+        install_hooks = _prompt_bool(
+            "Install pre-commit hooks?", default=not defaults.no_install_hooks
+        )
+    github_actions = (
+        not defaults.no_github_actions
+        if "no_github_actions" in skip
+        else _prompt_bool(
+            "Generate GitHub Actions workflow?", default=not defaults.no_github_actions
+        )
+    )
+    playwright, docker = _prompt_optional_features(defaults, profile_spec, skip)
+
+    chosen = replace(
         defaults,
         name=name,
+        name_from_cwd=name_from_cwd,
         python=python,
         type_mode=type_mode,
         profile=profile,
@@ -123,19 +220,29 @@ def _collect_options(
         version_format=version_format,
         docker=docker,
     )
+    return chosen, used_default_name
 
 
 def prompt_options(
     defaults: "Options",
     type_modes: Sequence[str],
     version_formats: Sequence[str] = ("0.0.0", "0.0"),
+    *,
+    skip_fields: Collection[str] = (),
+    check_profile_tools: Callable[[Profile], None] | None = None,
 ) -> "Options | None":
     """Prompt the user step-by-step for scaffold options and confirm before running.
 
     Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
     """
-    chosen = _collect_options(defaults, type_modes, version_formats)
-    _print_summary(chosen, PROFILES[chosen.profile])
+    chosen, used_default_name = _collect_options(
+        defaults,
+        type_modes,
+        version_formats,
+        skip_fields=skip_fields,
+        check_profile_tools=check_profile_tools,
+    )
+    _print_summary(chosen, PROFILES[chosen.profile], used_default_name=used_default_name)
 
     if not _prompt_bool("\nProceed with scaffolding?", default=True):
         return None
@@ -219,8 +326,8 @@ def prompt_link_options(
         return detected
     if action == "no":
         return None
-    chosen = _collect_options(detected, type_modes, version_formats)
-    _print_summary(chosen, PROFILES[chosen.profile])
+    chosen, used_default_name = _collect_options(detected, type_modes, version_formats)
+    _print_summary(chosen, PROFILES[chosen.profile], used_default_name=used_default_name)
     if not _prompt_bool("\nWrite .reposeed.json?", default=True):
         return None
     return chosen

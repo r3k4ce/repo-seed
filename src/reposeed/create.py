@@ -142,16 +142,58 @@ def _pin(versions: Mapping[str, str], key: str) -> str:
     return versions[key]
 
 
-def _resolve_project_name(options: "Options") -> tuple[str, bool]:
-    normalized = normalize_project_name(options.name)
+def validate_project_name(
+    raw_name: str,
+    profile: Profile,
+    *,
+    allow_default_fallback: bool = False,
+    interactive: bool = False,
+) -> tuple[str, bool]:
+    """Normalize and validate ``raw_name`` against ``profile`` rules.
+
+    Returns ``(normalized_project_name, used_default_name)``.
+    """
+    normalized = normalize_project_name(raw_name)
     if normalized is not None:
-        return normalized, False
-    if not options.name_from_cwd:
-        raise SetupError(
-            f'"{options.name}" contains no ASCII letters or digits. '
-            "Pass --name with a valid project name."
+        project, used_default_name = normalized, False
+    elif allow_default_fallback:
+        project, used_default_name = DEFAULT_PROJECT_NAME, True
+    else:
+        guidance = (
+            "Enter a project name with ASCII letters or digits."
+            if interactive
+            else "Pass --name with a valid project name."
         )
-    return DEFAULT_PROJECT_NAME, True
+        raise SetupError(f'"{raw_name}" contains no ASCII letters or digits. {guidance}')
+
+    _check_names(profile, project, interactive=interactive)
+    return project, used_default_name
+
+
+def validate_target_folder(options: "Options", cwd: Path, home: Path) -> Path:
+    """Resolve the target folder for ``options`` and validate that it can be scaffolded."""
+    root = _resolve_root(options, cwd)
+    _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
+    return root
+
+
+def validate_uv(runner: Runner, versions: Mapping[str, str] | None = None) -> Mapping[str, str]:
+    """Verify ``uv`` meets ``UV_MIN`` and return the loaded bundled versions mapping."""
+    resolved_versions = bundled_versions() if versions is None else versions
+    uv_min = _pin(resolved_versions, "UV_MIN")
+    require_uv(runner, uv_min)
+    return resolved_versions
+
+
+def validate_profile_tools(
+    profile: Profile, runner: Runner, versions: Mapping[str, str] | None = None
+) -> None:
+    """Verify profile-specific external tools (such as Node.js for frontend profiles)."""
+    if not profile.needs_node:
+        return
+    resolved_versions = bundled_versions() if versions is None else versions
+    node_min = _pin(resolved_versions, "NODE_MIN")
+    require_node(runner, node_min, profile.name)
 
 
 def _resolve_root(options: "Options", cwd: Path) -> Path:
@@ -253,22 +295,30 @@ def _check_folder(
             break
 
 
-def _check_names(profile: Profile, project: str) -> None:
+def _check_names(profile: Profile, project: str, *, interactive: bool = False) -> None:
     """Refuse names that would generate a project unable to import or install itself."""
     if profile.layout == "single":
         uv_project, package = project, package_name(project)
     else:
         uv_project, package = f"{project}-{BACKEND}", f"{package_name(project)}_{BACKEND}"
     if not package.isidentifier() or keyword.iskeyword(package):
+        guidance = (
+            "Enter a name that starts with a letter and is not a Python keyword."
+            if interactive
+            else "Pass --name with a name that starts with a letter and is not a Python keyword."
+        )
         raise SetupError(
             f'"{package}" is not a valid Python package name (from project name "{project}"). '
-            "Pass --name with a name that starts with a letter and is not a Python keyword."
+            f"{guidance}"
         )
     installed = {project_name(PIN_PACKAGES[key]) for add in profile.uv_adds for key in add.pins}
     if uv_project in installed:
+        guidance = (
+            "Enter a different name." if interactive else "Pass --name with a different name."
+        )
         raise SetupError(
             f'The project name "{uv_project}" is also the name of a package RepoSeed installs. '
-            "Pass --name with a different name."
+            f"{guidance}"
         )
 
 
@@ -294,21 +344,18 @@ def _preflight(options: "Options", runner: Runner, cwd: Path, home: Path) -> _Pr
         )
     if options.docker is not None and not profile.supports_docker:
         raise SetupError("--docker/--no-docker is not supported for the desktop profile.")
-    root = _resolve_root(options, cwd)
-    _check_folder(root, home, force=options.force, skip_if_exists=options.skip_if_exists)
-    project, used_default_name = _resolve_project_name(options)
-    _check_names(profile, project)
+    root = validate_target_folder(options, cwd, home)
+    project, used_default_name = validate_project_name(
+        options.name, profile, allow_default_fallback=options.name_from_cwd
+    )
 
     versions = bundled_versions()
-    uv_min = _pin(versions, "UV_MIN")
-    node_min = _pin(versions, "NODE_MIN") if profile.needs_node else None
     for add in profile.uv_adds:
         for key in add.pins:
             _pin(versions, key)
 
-    require_uv(runner, uv_min)
-    if node_min is not None:
-        require_node(runner, node_min, profile.name)
+    validate_uv(runner, versions)
+    validate_profile_tools(profile, runner, versions)
 
     parsed_target = parse_ruff_target(options.python)
     ruff_target = parsed_target or DEFAULT_RUFF_TARGET
