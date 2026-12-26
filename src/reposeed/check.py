@@ -16,7 +16,7 @@ from reposeed.metadata import (
     profile_versions,
     read_contained_bytes,
 )
-from reposeed.profiles import PROFILES, include_file, uses_docker, uses_playwright
+from reposeed.profiles import PROFILES, active_files
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
 
@@ -162,16 +162,7 @@ def inspect_repo(
     file_drifts: list[FileDrift] = []
     excluded_files: list[str] = []
 
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         rel_path = render(spec.dest, context, source=spec.dest)
         if not _matches_only(rel_path, only):
             continue

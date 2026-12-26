@@ -16,14 +16,7 @@ from reposeed.metadata import (
     normalize_exclude_patterns,
     write_metadata,
 )
-from reposeed.profiles import (
-    PROFILES,
-    FileSpec,
-    Profile,
-    include_file,
-    uses_docker,
-    uses_playwright,
-)
+from reposeed.profiles import PROFILES, FileSpec, Profile, active_files
 from reposeed.render import append_file, normalize_lf, read_template, render, write_file
 
 ActionKind = Literal["create", "overwrite", "replace_block", "conflict"]
@@ -139,18 +132,8 @@ def _active_specs_by_path(
     metadata: Metadata,
     context: Mapping[str, str],
 ) -> dict[str, FileSpec]:
-    options = metadata.options
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
     specs: dict[str, FileSpec] = {}
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, metadata.options):
         rel_path = render(spec.dest, context, source=spec.dest)
         specs[rel_path] = spec
     return specs
