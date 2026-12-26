@@ -2,12 +2,9 @@
 
 import base64
 import binascii
-import errno
 import hashlib
 import json
-import os
 import re
-import stat
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -15,6 +12,12 @@ from pathlib import Path
 from typing import cast
 
 from reposeed import __version__
+from reposeed._paths import (
+    UnsafePathError as UnsafePathError,
+)
+from reposeed._paths import (
+    read_contained_bytes as read_contained_bytes,
+)
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
 from reposeed.profiles import PROFILES, Profile, active_files, uses_playwright
 from reposeed.render import normalize_lf, read_template, render, write_file
@@ -30,72 +33,6 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class MetadataError(ValueError):
     """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
-
-
-class UnsafePathError(OSError):
-    """Raised when a repository path traverses a symlink or escapes the root."""
-
-
-def _validate_contained_path(root_real: Path, rel_path: str | Path) -> Path | None:
-    """Validate ``rel_path`` under ``root_real``, rejecting symlinks and escapes.
-
-    Returns the resolved regular file path, or ``None`` if the target does not exist
-    or is not a regular file.
-    """
-    rel = Path(rel_path)
-    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-
-    current = root_real
-    for part in rel.parts:
-        current = current / part
-        if current.is_symlink():
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.")
-
-    if not current.is_file():
-        return None
-
-    try:
-        resolved = current.resolve(strict=True)
-    except FileNotFoundError:
-        return None
-
-    if not resolved.is_relative_to(root_real):
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-    return resolved
-
-
-def read_contained_bytes(root_real: Path, rel_path: str | Path) -> bytes | None:
-    """Read raw bytes of ``rel_path`` under ``root_real`` without following symlinks.
-
-    Returns ``None`` if the path does not exist or is not a regular file.
-    Raises ``UnsafePathError`` if any relative path component is a symlink or if
-    the resolved path escapes ``root_real``.
-    """
-    resolved = _validate_contained_path(root_real, rel_path)
-    if resolved is None:
-        return None
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(resolved, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.") from error
-        raise
-
-    try:
-        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        os.close(fd)
-        raise
-
-    if not is_reg:
-        os.close(fd)
-        return None
-
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
 
 
 @dataclass(frozen=True)
