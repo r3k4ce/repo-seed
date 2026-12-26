@@ -2245,7 +2245,12 @@ def test_web_with_playwright_installs_and_wires_e2e(tmp_path: Path) -> None:
     assert "    npm --prefix frontend exec playwright install chromium\n" in readme
 
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/cache@v4" in ci
+    assert "~/.cache/ms-playwright" in ci
+    assert "playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}" in ci
     assert "Install Playwright Chromium" in ci
+    assert "npx playwright install --with-deps chromium" in ci
+    assert "npx playwright install-deps chromium" in ci
     assert "npm run test" in ci
     assert "npm run test:e2e" in ci
 
@@ -2280,6 +2285,8 @@ def test_game_without_playwright_omits_e2e(tmp_path: Path) -> None:
     assert "playwright" not in readme
 
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/cache@v4" not in ci
+    assert "~/.cache/ms-playwright" not in ci
     assert "Install Playwright Chromium" not in ci
     assert "test:e2e" not in ci
 
@@ -2552,6 +2559,124 @@ def test_write_metadata_rejects_symlink_pointing_outside_root(tmp_path: Path) ->
     with pytest.raises(UnsafePathError):
         write_metadata(project, PROFILES["base"], BASE, VERSIONS)
     assert outside.read_text(encoding="utf-8") == '{"canary": true}\n'
+
+
+@pytest.mark.parametrize("profile", ["web", "game"])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_split_skip_if_exists_rejects_backend_symlink(
+    tmp_path: Path, profile: str, dangling: bool
+) -> None:
+    outside_backend = tmp_path / "outside_backend"
+    if not dangling:
+        outside_backend.mkdir()
+    project = _project(tmp_path)
+    _symlink_or_skip(project / "backend", outside_backend, target_is_directory=True)
+
+    options = replace(
+        BASE,
+        profile=profile,
+        skip_if_exists=True,
+        no_git=True,
+        no_install_hooks=True,
+        no_github_actions=True,
+        version_format="0.0.0",
+    )
+    runner = FakeRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, project, tmp_path / "home")
+
+    assert isinstance(info.value.cause, UnsafePathError)
+    assert not any("uv init" in call for call in runner.calls)
+    if dangling:
+        assert not outside_backend.exists()
+    else:
+        assert list(outside_backend.iterdir()) == []
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_split_skip_if_exists_rejects_git_symlink(tmp_path: Path, dangling: bool) -> None:
+    outside_git = tmp_path / "outside_git"
+    if not dangling:
+        outside_git.mkdir()
+    project = _project(tmp_path)
+    _symlink_or_skip(project / ".git", outside_git, target_is_directory=True)
+
+    options = replace(
+        BASE,
+        profile="web",
+        skip_if_exists=True,
+        no_git=False,
+        no_install_hooks=True,
+        no_github_actions=True,
+    )
+    runner = FakeRunner(project)
+    with pytest.raises(ScaffoldError) as info:
+        create(options, runner, project, tmp_path / "home")
+
+    assert isinstance(info.value.cause, UnsafePathError)
+    assert not any("uv init" in call for call in runner.calls)
+    assert not any("git init" in call for call in runner.calls)
+    if dangling:
+        assert not outside_git.exists()
+    else:
+        assert list(outside_git.iterdir()) == []
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_install_frontend_rejects_frontend_symlink(tmp_path: Path, dangling: bool) -> None:
+    outside_frontend = tmp_path / "outside_frontend"
+    if not dangling:
+        outside_frontend.mkdir()
+    project = _project(tmp_path)
+    _symlink_or_skip(project / "frontend", outside_frontend, target_is_directory=True)
+
+    runner = FakeRunner(project)
+    split = reposeed.create._SplitContext(
+        prefix="frontend",
+        cancel=threading.Event(),
+        output_lock=threading.Lock(),
+    )
+    with pytest.raises(UnsafePathError):
+        reposeed.create._install_frontend(
+            PROFILES["web"],
+            runner,
+            project,
+            playwright=False,
+            split=split,
+        )
+
+    assert runner.calls == []
+    if dangling:
+        assert not outside_frontend.exists()
+    else:
+        assert list(outside_frontend.iterdir()) == []
+
+
+def test_set_initial_pyproject_version_rejects_symlink_before_reading(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_pyproject.toml"
+    outside.write_text('[project]\nname = "x"\nversion = "0.1.0"\n', encoding="utf-8")
+    project = _project(tmp_path)
+    pyproject = project / "pyproject.toml"
+    _symlink_or_skip(pyproject, outside)
+
+    with pytest.raises(UnsafePathError):
+        reposeed.create._set_initial_pyproject_version(pyproject, "0.0.0", root=project)
+
+    assert 'version = "0.1.0"' in outside.read_text(encoding="utf-8")
+
+
+def test_split_create_allows_symlinked_root_ancestor(tmp_path: Path) -> None:
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link_parent"
+    _symlink_or_skip(link_parent, real_parent, target_is_directory=True)
+
+    project = link_parent / "project"
+    project.mkdir()
+    _create(replace(BASE, profile="web", no_install_hooks=True), project)
+
+    assert (project / "backend" / "pyproject.toml").is_file()
+    assert (project / "frontend" / "package.json").is_file()
 
 
 @pytest.mark.parametrize("docker", [True, False])

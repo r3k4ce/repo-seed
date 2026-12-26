@@ -8,6 +8,9 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from reposeed._paths import resolve_safe_relative
+from reposeed.render import write_file
+
 MARKER_NAME = ".reposeed-incomplete"
 
 
@@ -23,43 +26,11 @@ def _snapshot_paths(root: Path) -> set[str]:
     return found
 
 
-def _has_symlink_ancestor(root: Path, parts: tuple[str, ...]) -> bool:
-    """Return ``True`` if any parent segment strictly below ``root`` is a symlink or unreadable."""
-    ancestor = root
-    for part in parts[:-1]:
-        ancestor = ancestor / part
-        try:
-            if ancestor.is_symlink():
-                return True
-        except OSError:
-            return True
-    return False
-
-
 def _safe_relative(root: Path, rel: str) -> Path | None:
     """Resolve ``rel`` inside ``root`` if it is a safe relative path, else ``None``."""
     if not rel or rel == MARKER_NAME:
         return None
-    posix = PurePosixPath(rel)
-    if (
-        posix.is_absolute()
-        or not posix.parts
-        or any(part in ("", ".", "..") for part in posix.parts)
-    ):
-        return None
-    candidate = root.joinpath(*posix.parts)
-    try:
-        candidate.relative_to(root)
-        resolved_root = root.resolve()
-    except (OSError, ValueError):
-        return None
-    if _has_symlink_ancestor(root, posix.parts):
-        return None
-    try:
-        candidate.parent.resolve().relative_to(resolved_root)
-    except (OSError, ValueError):
-        return None
-    return candidate
+    return resolve_safe_relative(root, rel)
 
 
 def _make_writable(path: Path) -> None:
@@ -243,7 +214,7 @@ class RollbackTracker:
 
     def _write_marker(self, created: Sequence[str]) -> None:
         payload = json.dumps({"created": list(created)}, indent=2) + "\n"
-        self.marker.write_text(payload, encoding="utf-8", newline="\n")
+        write_file(self.marker, payload, root=self.root)
 
     def sync(self) -> None:
         """Record any newly created files and directories to the in-progress marker."""

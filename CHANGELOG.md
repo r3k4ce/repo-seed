@@ -7,6 +7,7 @@ See the README for the current project description and usage.
 
 ### Added
 
+- **`reposeed link [PATH]` subcommand** to adopt existing repositories by auto-detecting profile and options (using only the Python 3.10 standard library), supporting explicit flag overrides, interactive TTY confirmation/editing, `--dry-run` preview, and `--force` overwrite protection when writing `.reposeed.json`.
 - **`-i` / `--interactive` CLI flag** (mutually exclusive with `--defaults` and `--no-input`) to force all interactive wizard prompts on a TTY, failing with exit code `2` when used without a terminal.
 
 ### Changed

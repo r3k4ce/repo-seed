@@ -116,13 +116,13 @@ def _prompt_optional_features(
     profile_spec: Profile,
     skip: Collection[str],
 ) -> tuple[bool | None, bool | None]:
-    playwright: bool | None = defaults.playwright
+    playwright: bool | None = defaults.playwright if profile_spec.needs_node else None
     if profile_spec.needs_node and "playwright" not in skip:
         playwright = _prompt_bool(
             "Add Playwright E2E tests?",
             default=uses_playwright(profile_spec, defaults.playwright),
         )
-    docker: bool | None = defaults.docker
+    docker: bool | None = defaults.docker if profile_spec.supports_docker else None
     if profile_spec.supports_docker and "docker" not in skip:
         docker = _prompt_bool(
             "Add Docker support?",
@@ -132,9 +132,13 @@ def _prompt_optional_features(
 
 
 def _print_summary(
-    chosen: "Options", profile_spec: Profile, *, used_default_name: bool = False
+    chosen: "Options",
+    profile_spec: Profile,
+    *,
+    title: str = "Summary:",
+    used_default_name: bool = False,
 ) -> None:
-    print("\nSummary:")
+    print(f"\n{title}")
     display_name = (
         f'{DEFAULT_PROJECT_NAME} (fallback for "{chosen.name}")'
         if used_default_name
@@ -157,18 +161,14 @@ def _print_summary(
         print(f"  Docker:         {_format_bool(chosen.docker)}")
 
 
-def prompt_options(
+def _collect_options(
     defaults: "Options",
     type_modes: Sequence[str],
-    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+    version_formats: Sequence[str],
     *,
     skip_fields: Collection[str] = (),
     check_profile_tools: Callable[[Profile], None] | None = None,
-) -> "Options | None":
-    """Prompt the user step-by-step for scaffold options and confirm before running.
-
-    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
-    """
+) -> tuple["Options", bool]:
     skip = frozenset(skip_fields)
     profile, profile_spec = _prompt_profile(defaults, skip, check_profile_tools)
     name, name_from_cwd, used_default_name = _prompt_project_name(defaults, profile_spec, skip)
@@ -220,9 +220,61 @@ def prompt_options(
         version_format=version_format,
         docker=docker,
     )
+    return chosen, used_default_name
 
-    _print_summary(chosen, profile_spec, used_default_name=used_default_name)
+
+def prompt_options(
+    defaults: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+    *,
+    skip_fields: Collection[str] = (),
+    check_profile_tools: Callable[[Profile], None] | None = None,
+) -> "Options | None":
+    """Prompt the user step-by-step for scaffold options and confirm before running.
+
+    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
+    """
+    chosen, used_default_name = _collect_options(
+        defaults,
+        type_modes,
+        version_formats,
+        skip_fields=skip_fields,
+        check_profile_tools=check_profile_tools,
+    )
+    _print_summary(chosen, PROFILES[chosen.profile], used_default_name=used_default_name)
 
     if not _prompt_bool("\nProceed with scaffolding?", default=True):
+        return None
+    return chosen
+
+
+def _prompt_link_action() -> str:
+    while True:
+        raw = input("\nWrite .reposeed.json with these settings? [Y/n/e]: ").strip().lower()
+        if not raw or raw in ("y", "yes"):
+            return "yes"
+        if raw in ("n", "no"):
+            return "no"
+        if raw in ("e", "edit"):
+            return "edit"
+        print("Please answer 'y', 'n', or 'e' to edit.")
+
+
+def prompt_link_options(
+    detected: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+) -> "Options | None":
+    """Display detected link settings and prompt to confirm, edit, or abort."""
+    _print_summary(detected, PROFILES[detected.profile], title="Detected settings:")
+    action = _prompt_link_action()
+    if action == "yes":
+        return detected
+    if action == "no":
+        return None
+    chosen, used_default_name = _collect_options(detected, type_modes, version_formats)
+    _print_summary(chosen, PROFILES[chosen.profile], used_default_name=used_default_name)
+    if not _prompt_bool("\nWrite .reposeed.json?", default=True):
         return None
     return chosen

@@ -159,6 +159,10 @@ reportUntypedClassDecorator = false
 reportUntypedBaseClass = false
 reportUnusedFunction = false
 
+[[tool.pyright.executionEnvironments]]
+root = "scripts"
+extraPaths = ["scripts"]
+
 [tool.vulture]
 min_confidence = 80
 paths = ["src/reposeed", "scripts"]
