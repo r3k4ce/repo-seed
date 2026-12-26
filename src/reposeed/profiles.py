@@ -31,6 +31,7 @@ class FileSpec:
     dest: str
     mode: Literal["write", "append"] = "write"
     when: Literal["always", "github_actions", "playwright", "no_playwright", "docker"] = "always"
+    ownership: Literal["managed", "starter"] = "managed"
 
 
 @dataclass(frozen=True)
@@ -85,9 +86,9 @@ SINGLE_HEADER = (
 ENV_EXAMPLE = FileSpec("common/env.example", ".env.example")
 
 SINGLE_SHARED_FILES = (
-    FileSpec("common/init.py", "src/__PACKAGE_NAME__/__init__.py"),
-    FileSpec("base/config.py", "src/__PACKAGE_NAME__/config.py"),
-    FileSpec("base/test_smoke.py", "tests/test_smoke.py"),
+    FileSpec("common/init.py", "src/__PACKAGE_NAME__/__init__.py", ownership="starter"),
+    FileSpec("base/config.py", "src/__PACKAGE_NAME__/config.py", ownership="starter"),
+    FileSpec("base/test_smoke.py", "tests/test_smoke.py", ownership="starter"),
     FileSpec("base/pyproject.append.toml", "pyproject.toml", mode="append"),
     FileSpec("base/editorconfig", ".editorconfig"),
     FileSpec("base/gitattributes", ".gitattributes"),
@@ -98,7 +99,7 @@ SINGLE_SHARED_FILES = (
     FileSpec("scripts/base/fix.py", "scripts/fix.py"),
     FileSpec("scripts/base/dev.py", "scripts/dev.py"),
     FileSpec("base/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
-    FileSpec("common/CHANGELOG.md", "CHANGELOG.md"),
+    FileSpec("common/CHANGELOG.md", "CHANGELOG.md", ownership="starter"),
 )
 """Files shared by single-layout profiles (``base``, ``desktop``)."""
 
@@ -115,9 +116,9 @@ BASE = Profile(
     uv_adds=SINGLE_UV_ADDS,
     files=(
         *SINGLE_SHARED_FILES,
-        FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
-        FileSpec("base/AGENTS.md", "AGENTS.md"),
-        FileSpec("base/README.md", "README.md"),
+        FileSpec("base/__main__.py", "src/__PACKAGE_NAME__/__main__.py", ownership="starter"),
+        FileSpec("base/AGENTS.md", "AGENTS.md", ownership="starter"),
+        FileSpec("base/README.md", "README.md", ownership="starter"),
         FileSpec("base/Dockerfile", "Dockerfile", when="docker"),
         FileSpec("base/dockerignore", ".dockerignore", when="docker"),
     ),
@@ -145,14 +146,26 @@ DESKTOP = replace(
     ),
     files=(
         *SINGLE_SHARED_FILES,
-        FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/ui/__init__.py"),
-        FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/models/__init__.py"),
-        FileSpec("desktop/empty_init.py", "src/__PACKAGE_NAME__/services/__init__.py"),
-        FileSpec("desktop/main_window.py", "src/__PACKAGE_NAME__/ui/main_window.py"),
-        FileSpec("desktop/__main__.py", "src/__PACKAGE_NAME__/__main__.py"),
-        FileSpec("desktop/test_desktop_smoke.py", "tests/test_desktop_smoke.py"),
-        FileSpec("desktop/AGENTS.md", "AGENTS.md"),
-        FileSpec("desktop/README.md", "README.md"),
+        FileSpec(
+            "desktop/empty_init.py", "src/__PACKAGE_NAME__/ui/__init__.py", ownership="starter"
+        ),
+        FileSpec(
+            "desktop/empty_init.py", "src/__PACKAGE_NAME__/models/__init__.py", ownership="starter"
+        ),
+        FileSpec(
+            "desktop/empty_init.py",
+            "src/__PACKAGE_NAME__/services/__init__.py",
+            ownership="starter",
+        ),
+        FileSpec(
+            "desktop/main_window.py", "src/__PACKAGE_NAME__/ui/main_window.py", ownership="starter"
+        ),
+        FileSpec("desktop/__main__.py", "src/__PACKAGE_NAME__/__main__.py", ownership="starter"),
+        FileSpec(
+            "desktop/test_desktop_smoke.py", "tests/test_desktop_smoke.py", ownership="starter"
+        ),
+        FileSpec("desktop/AGENTS.md", "AGENTS.md", ownership="starter"),
+        FileSpec("desktop/README.md", "README.md", ownership="starter"),
     ),
     template_context=(
         ("GITATTRIBUTES_EXTRA_LF", "\n*.ps1 text eol=lf"),
@@ -174,28 +187,32 @@ DESKTOP = replace(
 SPLIT_FRESH_PATHS = ("backend", "frontend", "package.json", "pyproject.toml")
 
 SPLIT_SHARED_FILES = (
-    FileSpec("common/init.py", "backend/src/__BACKEND_PACKAGE_NAME__/__init__.py"),
-    FileSpec("web/config.py", "backend/src/__BACKEND_PACKAGE_NAME__/config.py"),
+    FileSpec(
+        "common/init.py", "backend/src/__BACKEND_PACKAGE_NAME__/__init__.py", ownership="starter"
+    ),
+    FileSpec(
+        "web/config.py", "backend/src/__BACKEND_PACKAGE_NAME__/config.py", ownership="starter"
+    ),
     FileSpec("web/pyproject.append.toml", "backend/pyproject.toml", mode="append"),
     FileSpec("common/npmrc", "frontend/.npmrc"),
     FileSpec("common/tsconfig.json", "frontend/tsconfig.json"),
     FileSpec("web/tsconfig.app.json", "frontend/tsconfig.app.json"),
     FileSpec("common/tsconfig.node.json", "frontend/tsconfig.node.json"),
     FileSpec("common/vite-env.d.ts", "frontend/src/vite-env.d.ts"),
-    FileSpec("common/env.ts", "frontend/src/env.ts"),
+    FileSpec("common/env.ts", "frontend/src/env.ts", ownership="starter"),
     FileSpec("web/editorconfig", ".editorconfig"),
     FileSpec("web/gitattributes", ".gitattributes"),
     FileSpec("web/gitignore.append", ".gitignore", mode="append"),
     FileSpec("web/pre-commit-config.yaml", ".pre-commit-config.yaml"),
     FileSpec("scripts/web/dev.py", "scripts/dev.py"),
     FileSpec("scripts/web/sync_api_types.py", "scripts/sync_api_types.py"),
-    FileSpec("web/README.md", "README.md"),
+    FileSpec("web/README.md", "README.md", ownership="starter"),
     FileSpec("game/playwright.config.ts", "frontend/playwright.config.ts", when="playwright"),
     ENV_EXAMPLE,
     FileSpec("web/ci.yml", ".github/workflows/ci.yml", when="github_actions"),
     FileSpec("web/Dockerfile", "Dockerfile", when="docker"),
     FileSpec("web/dockerignore", ".dockerignore", when="docker"),
-    FileSpec("common/CHANGELOG.md", "CHANGELOG.md"),
+    FileSpec("common/CHANGELOG.md", "CHANGELOG.md", ownership="starter"),
 )
 
 WEB = Profile(
@@ -216,25 +233,34 @@ WEB = Profile(
     ),
     files=(
         *SPLIT_SHARED_FILES,
-        FileSpec("web/backend_main.py", "backend/src/__BACKEND_PACKAGE_NAME__/main.py"),
-        FileSpec("web/test_health.py", "backend/tests/test_health.py"),
-        FileSpec("web/package.json", "frontend/package.json"),
+        FileSpec(
+            "web/backend_main.py",
+            "backend/src/__BACKEND_PACKAGE_NAME__/main.py",
+            ownership="starter",
+        ),
+        FileSpec("web/test_health.py", "backend/tests/test_health.py", ownership="starter"),
+        FileSpec("web/package.json", "frontend/package.json", ownership="starter"),
         FileSpec("web/knip.json", "frontend/knip.json"),
-        FileSpec("web/index.html", "frontend/index.html"),
+        FileSpec("web/index.html", "frontend/index.html", ownership="starter"),
         FileSpec("web/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("web/eslint.config.js", "frontend/eslint.config.js"),
-        FileSpec("web/frontend_main.tsx", "frontend/src/main.tsx"),
-        FileSpec("web/api_schema.d.ts", "frontend/src/api/schema.d.ts"),
-        FileSpec("web/App.tsx", "frontend/src/App.tsx"),
-        FileSpec("web/App.test.tsx", "frontend/src/App.test.tsx"),
-        FileSpec("web/test_setup.ts", "frontend/src/test/setup.ts"),
-        FileSpec("web/web-smoke.spec.ts", "frontend/tests/web-smoke.spec.ts", when="playwright"),
-        FileSpec("web/style.css", "frontend/src/style.css"),
+        FileSpec("web/frontend_main.tsx", "frontend/src/main.tsx", ownership="starter"),
+        FileSpec("web/api_schema.d.ts", "frontend/src/api/schema.d.ts", ownership="starter"),
+        FileSpec("web/App.tsx", "frontend/src/App.tsx", ownership="starter"),
+        FileSpec("web/App.test.tsx", "frontend/src/App.test.tsx", ownership="starter"),
+        FileSpec("web/test_setup.ts", "frontend/src/test/setup.ts", ownership="starter"),
+        FileSpec(
+            "web/web-smoke.spec.ts",
+            "frontend/tests/web-smoke.spec.ts",
+            when="playwright",
+            ownership="starter",
+        ),
+        FileSpec("web/style.css", "frontend/src/style.css", ownership="starter"),
         FileSpec("scripts/web/check.py", "scripts/check.py", when="no_playwright"),
         FileSpec("scripts/web/fix.py", "scripts/fix.py", when="no_playwright"),
         FileSpec("scripts/game/check.py", "scripts/check.py", when="playwright"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py", when="playwright"),
-        FileSpec("web/AGENTS.md", "AGENTS.md"),
+        FileSpec("web/AGENTS.md", "AGENTS.md", ownership="starter"),
     ),
     npm_install=True,
     playwright=False,
@@ -264,21 +290,30 @@ GAME = Profile(
     uv_adds=WEB.uv_adds,
     files=(
         *SPLIT_SHARED_FILES,
-        FileSpec("game/backend_main.py", "backend/src/__BACKEND_PACKAGE_NAME__/main.py"),
-        FileSpec("game/test_game_api.py", "backend/tests/test_game_api.py"),
-        FileSpec("game/package.json", "frontend/package.json"),
+        FileSpec(
+            "game/backend_main.py",
+            "backend/src/__BACKEND_PACKAGE_NAME__/main.py",
+            ownership="starter",
+        ),
+        FileSpec("game/test_game_api.py", "backend/tests/test_game_api.py", ownership="starter"),
+        FileSpec("game/package.json", "frontend/package.json", ownership="starter"),
         FileSpec("game/knip.json", "frontend/knip.json"),
-        FileSpec("game/index.html", "frontend/index.html"),
+        FileSpec("game/index.html", "frontend/index.html", ownership="starter"),
         FileSpec("game/vite.config.ts", "frontend/vite.config.ts"),
         FileSpec("game/eslint.config.js", "frontend/eslint.config.js"),
-        FileSpec("game/frontend_main.ts", "frontend/src/main.ts"),
-        FileSpec("game/api_schema.d.ts", "frontend/src/api/schema.d.ts"),
-        FileSpec("game/scene.ts", "frontend/src/game/GameScene.ts"),
-        FileSpec("game/game-smoke.spec.ts", "frontend/tests/game-smoke.spec.ts", when="playwright"),
-        FileSpec("game/style.css", "frontend/src/style.css"),
+        FileSpec("game/frontend_main.ts", "frontend/src/main.ts", ownership="starter"),
+        FileSpec("game/api_schema.d.ts", "frontend/src/api/schema.d.ts", ownership="starter"),
+        FileSpec("game/scene.ts", "frontend/src/game/GameScene.ts", ownership="starter"),
+        FileSpec(
+            "game/game-smoke.spec.ts",
+            "frontend/tests/game-smoke.spec.ts",
+            when="playwright",
+            ownership="starter",
+        ),
+        FileSpec("game/style.css", "frontend/src/style.css", ownership="starter"),
         FileSpec("scripts/game/check.py", "scripts/check.py"),
         FileSpec("scripts/game/fix.py", "scripts/fix.py"),
-        FileSpec("game/AGENTS.md", "AGENTS.md"),
+        FileSpec("game/AGENTS.md", "AGENTS.md", ownership="starter"),
     ),
     npm_install=True,
     playwright=True,

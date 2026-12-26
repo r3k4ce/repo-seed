@@ -828,7 +828,13 @@ def _write_metadata(
     if tracker is not None:
         tracker.backup(metadata_path)
         tracker.register_path(metadata_path)
-    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+    write_metadata(
+        prepared.root,
+        prepared.profile,
+        options,
+        prepared.versions,
+        context=prepared.context,
+    )
 
 
 def _sync_tracker(tracker: RollbackTracker | None) -> None:

@@ -13,7 +13,7 @@ import reposeed.create
 import reposeed.rollback
 from reposeed.cli import Options, main
 from reposeed.create import SCRIPT_RUNNER_TEMPLATE, ScaffoldError, create
-from reposeed.metadata import METADATA_FILE, write_metadata
+from reposeed.metadata import METADATA_FILE, encode_baseline, write_metadata
 from reposeed.profiles import PIN_PACKAGES, PROFILES
 from reposeed.render import TemplateError, UnsafePathError, normalize_lf, read_template, render
 from reposeed.rollback import MARKER_NAME, RollbackTracker
@@ -787,6 +787,34 @@ def test_desktop_files(tmp_path: Path) -> None:
 
     assert sorted(desktop) == sorted([*base, *DESKTOP_PATHS])
     # desktop (ported from new-project.ps1) differs from base in these shared files.
+    base_meta = json.loads(base[".reposeed.json"])
+    expected_gitattributes = base[".gitattributes"].replace(
+        "*.txt text eol=lf\n", "*.txt text eol=lf\n*.ps1 text eol=lf\n"
+    )
+    expected_ci = base[".github/workflows/ci.yml"].replace(
+        "      - name: Sync dependencies\n",
+        "      # PySide6 imports libEGL at load time, which ubuntu-latest does not ship.\n"
+        "      - name: Install system libraries\n"
+        "        run: sudo apt-get update && sudo apt-get install -y libegl1\n"
+        "\n"
+        "      - name: Sync dependencies\n",
+    )
+    desktop_meta = {
+        **base_meta,
+        "profile": "desktop",
+        "versions": {**base_meta["versions"], "PY_PYSIDE6": VERSIONS["PY_PYSIDE6"]},
+        "files": {
+            **base_meta["files"],
+            ".gitattributes": {
+                "sha256": encode_baseline(expected_gitattributes).sha256,
+                "content_zlib_b64": encode_baseline(expected_gitattributes).content_zlib_b64,
+            },
+            ".github/workflows/ci.yml": {
+                "sha256": encode_baseline(expected_ci).sha256,
+                "content_zlib_b64": encode_baseline(expected_ci).content_zlib_b64,
+            },
+        },
+    }
     expected = {
         **base,
         "AGENTS.md": read_template("desktop/AGENTS.md")
@@ -804,24 +832,9 @@ def test_desktop_files(tmp_path: Path) -> None:
         "src/demo_app/__main__.py": read_template("desktop/__main__.py").replace(
             "__PACKAGE_NAME__", "demo_app"
         ),
-        ".gitattributes": base[".gitattributes"].replace(
-            "*.txt text eol=lf\n", "*.txt text eol=lf\n*.ps1 text eol=lf\n"
-        ),
-        ".github/workflows/ci.yml": base[".github/workflows/ci.yml"].replace(
-            "      - name: Sync dependencies\n",
-            "      # PySide6 imports libEGL at load time, which ubuntu-latest does not ship.\n"
-            "      - name: Install system libraries\n"
-            "        run: sudo apt-get update && sudo apt-get install -y libegl1\n"
-            "\n"
-            "      - name: Sync dependencies\n",
-        ),
-        ".reposeed.json": base[".reposeed.json"]
-        .replace('"profile": "base",', '"profile": "desktop",')
-        .replace(
-            f'    "PY_PYRIGHT": "{VERSIONS["PY_PYRIGHT"]}",\n',
-            f'    "PY_PYRIGHT": "{VERSIONS["PY_PYRIGHT"]}",\n'
-            f'    "PY_PYSIDE6": "{VERSIONS["PY_PYSIDE6"]}",\n',
-        ),
+        ".gitattributes": expected_gitattributes,
+        ".github/workflows/ci.yml": expected_ci,
+        ".reposeed.json": json.dumps(desktop_meta, indent=2, sort_keys=True) + "\n",
     }
     for path in (
         "AGENTS.md",
