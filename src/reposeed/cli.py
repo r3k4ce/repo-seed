@@ -17,7 +17,7 @@ from reposeed.config import (
     resolve_defaults,
 )
 from reposeed.profiles import PROFILES
-from reposeed.prompt import prompt_options
+from reposeed.prompt import prompt_link_options, prompt_options, prompt_reconfigure
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
@@ -124,6 +124,7 @@ def _parser() -> argparse.ArgumentParser:
             "subcommands:\n"
             "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
             "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project.\n"
+            "  reposeed link [PATH]    Link an existing repository by generating .reposeed.json.\n"
             "  reposeed update [PATH]  Apply template and pin updates to a generated project."
         ),
     )
@@ -208,15 +209,22 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Scaffold into a non-empty directory without overwriting pre-existing files.",
     )
-    parser.add_argument(
+    prompt_group = parser.add_mutually_exclusive_group()
+    prompt_group.add_argument(
         "--defaults",
         action="store_true",
         help="Use default options without interactive prompts.",
     )
-    parser.add_argument(
+    prompt_group.add_argument(
         "--no-input",
         action="store_true",
         help="Disable interactive prompts and use default options.",
+    )
+    prompt_group.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="Force the interactive setup wizard for all options (requires a terminal).",
     )
     parser.add_argument(
         "--exclude",
@@ -319,31 +327,52 @@ def _options_from_namespace(
     )
 
 
-def _should_prompt(namespace: argparse.Namespace) -> bool:
+def _explicit_fields(namespace: argparse.Namespace) -> frozenset[str]:
+    candidates = (
+        ("name", namespace.name is not None),
+        ("profile", namespace.profile is not None),
+        ("python", namespace.python is not None),
+        ("type_mode", namespace.type_mode is not None),
+        ("version_format", namespace.version_format is not None),
+        ("no_git", namespace.no_git is not None),
+        ("no_install_hooks", namespace.no_install_hooks is not None),
+        ("no_github_actions", namespace.no_github_actions is not None),
+        ("playwright", namespace.playwright is not None),
+        ("docker", namespace.docker is not None),
+    )
+    return frozenset(field for field, supplied in candidates if supplied)
+
+
+def _promptable_fields(options: Options, explicit_fields: frozenset[str]) -> frozenset[str]:
+    fields = {
+        "name",
+        "profile",
+        "python",
+        "type_mode",
+        "version_format",
+        "no_git",
+        "no_github_actions",
+    }
+    if not ("no_git" in explicit_fields and options.no_git):
+        fields.add("no_install_hooks")
+    profile_spec = PROFILES[options.profile]
+    if profile_spec.needs_node:
+        fields.add("playwright")
+    if profile_spec.supports_docker:
+        fields.add("docker")
+    return frozenset(fields)
+
+
+def _should_prompt(
+    namespace: argparse.Namespace,
+    options: Options,
+    explicit_fields: frozenset[str],
+) -> bool:
     if namespace.defaults or namespace.no_input:
         return False
-    return not any(
-        (
-            namespace.target is not None,
-            namespace.name is not None,
-            namespace.python is not None,
-            namespace.type_mode is not None,
-            namespace.version_format is not None,
-            namespace.profile is not None,
-            namespace.no_git is not None,
-            namespace.no_install_hooks is not None,
-            namespace.no_github_actions is not None,
-            namespace.playwright is not None,
-            namespace.docker is not None,
-            namespace.config is not None,
-            namespace.no_config,
-            namespace.keep_on_error,
-            namespace.force,
-            namespace.skip_if_exists,
-            namespace.dry_run,
-            bool(namespace.exclude),
-        )
-    )
+    if namespace.interactive:
+        return True
+    return not (_promptable_fields(options, explicit_fields) <= explicit_fields)
 
 
 def _is_interactive() -> bool:
@@ -459,6 +488,11 @@ def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
             "Skip matching managed paths, directory prefixes, or globs for this run (repeatable)."
         ),
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Include starter files when paired with --only.",
+    )
     return parser
 
 
@@ -473,17 +507,18 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         target: Path = namespace.path
         only: list[str] = namespace.only
         exclude: list[str] = namespace.exclude
+        force = bool(namespace.force)
     except KeyboardInterrupt:
         return 130
 
-    from reposeed.check import run_check, run_diff
+    from reposeed.check import FilterError, run_check, run_diff
     from reposeed.metadata import MetadataError
 
     try:
         if command == "check":
-            return run_check(target, only=only, exclude=exclude)
-        return run_diff(target, only=only, exclude=exclude)
-    except MetadataError as error:
+            return run_check(target, only=only, exclude=exclude, include_starter=force)
+        return run_diff(target, only=only, exclude=exclude, include_starter=force)
+    except (MetadataError, FilterError) as error:
         return _fail(2, error)
     except (VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)
@@ -538,7 +573,108 @@ def _update_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow updating a git repository with uncommitted changes.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Overwrite conflicting write-mode files and allow targeting starter files with --only."
+        ),
+    )
+    parser.add_argument(
+        "--conflict",
+        choices=("inline", "rej", "skip"),
+        default="inline",
+        help=(
+            "How to handle 3-way merge conflicts: inline markers, .rej patch files, or skip "
+            "(default: inline)."
+        ),
+    )
+    parser.add_argument(
+        "--no-sync-deps",
+        action="store_true",
+        help="Skip running 'uv add' for changed Python pins and keep recorded pins unchanged.",
+    )
+    parser.add_argument(
+        "--python",
+        default=None,
+        help="Override the saved Python version (for example, 3.13 or 3.13.1).",
+    )
+    parser.add_argument(
+        "--type-mode",
+        choices=TYPE_MODES,
+        default=None,
+        help="Override the saved Pyright type-checking strictness.",
+    )
+    parser.add_argument(
+        "--version-format",
+        choices=VERSION_FORMATS,
+        default=None,
+        help="Override the saved initial version format (0.0.0 or 0.0).",
+    )
+    gh_group = parser.add_mutually_exclusive_group()
+    gh_group.add_argument(
+        "--github-actions",
+        dest="no_github_actions",
+        action="store_false",
+        default=None,
+        help="Enable GitHub Actions workflow generation.",
+    )
+    gh_group.add_argument(
+        "--no-github-actions",
+        dest="no_github_actions",
+        action="store_true",
+        default=None,
+        help="Disable GitHub Actions workflow generation and remove unmodified workflow files.",
+    )
+    pw_group = parser.add_mutually_exclusive_group()
+    pw_group.add_argument(
+        "--playwright",
+        dest="playwright",
+        action="store_true",
+        default=None,
+        help="Enable Playwright E2E tests (web/game profiles).",
+    )
+    pw_group.add_argument(
+        "--no-playwright",
+        dest="playwright",
+        action="store_false",
+        default=None,
+        help="Disable Playwright E2E tests and remove unmodified Playwright files (web/game).",
+    )
+    parser.add_argument(
+        "-i",
+        "--reconfigure",
+        action="store_true",
+        help="Interactively reconfigure mutable project options before updating.",
+    )
     return parser
+
+
+def _resolve_update_target_options(
+    target: Path,
+    namespace: argparse.Namespace,
+    *,
+    reconfigure: bool,
+) -> Options | None:
+    from reposeed.metadata import load_metadata
+    from reposeed.update import OptionOverrides, UpdateError, resolve_target_options
+
+    overrides = OptionOverrides(
+        python=namespace.python,
+        type_mode=namespace.type_mode,
+        version_format=namespace.version_format,
+        no_github_actions=namespace.no_github_actions,
+        playwright=namespace.playwright,
+    )
+    if reconfigure and not _is_interactive():
+        raise UpdateError("--reconfigure requires an interactive terminal.")
+    if not overrides.has_any and not reconfigure:
+        return None
+    metadata = load_metadata(target)
+    target_options = resolve_target_options(metadata, overrides)
+    if reconfigure:
+        return prompt_reconfigure(target_options, TYPE_MODES, VERSION_FORMATS)
+    return target_options
 
 
 def _run_update(args: Sequence[str]) -> int:
@@ -550,13 +686,32 @@ def _run_update(args: Sequence[str]) -> int:
         exclude: list[str] = namespace.exclude
         save_exclude = bool(namespace.save_exclude)
         allow_dirty = bool(namespace.allow_dirty)
+        force = bool(namespace.force)
+        conflict: str = namespace.conflict
+        sync_deps = not bool(namespace.no_sync_deps)
+        reconfigure = bool(namespace.reconfigure)
     except KeyboardInterrupt:
         return 130
 
+    from reposeed.check import FilterError
     from reposeed.metadata import MetadataError
-    from reposeed.update import UpdateError, UpdateOptions, run_update
+    from reposeed.update import ConflictMode, UpdateError, UpdateOptions, run_update
+
+    resolved_conflict: ConflictMode
+    if conflict == "rej":
+        resolved_conflict = "rej"
+    elif conflict == "skip":
+        resolved_conflict = "skip"
+    else:
+        resolved_conflict = "inline"
 
     try:
+        target_options = _resolve_update_target_options(
+            target, namespace, reconfigure=reconfigure
+        )
+        if reconfigure and target_options is None:
+            print("Aborted.")
+            return 130
         return run_update(
             target,
             UpdateOptions(
@@ -565,13 +720,156 @@ def _run_update(args: Sequence[str]) -> int:
                 save_exclude=save_exclude,
                 dry_run=dry_run,
                 allow_dirty=allow_dirty,
+                force=force,
+                conflict=resolved_conflict,
+                sync_deps=sync_deps,
+                target_options=target_options,
             ),
         )
-    except MetadataError as error:
+    except (MetadataError, FilterError) as error:
         return _fail(2, error)
     except (UpdateError, VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)
+    except (KeyboardInterrupt, EOFError):
+        return 130
+
+
+def _link_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed link",
+        allow_abbrev=False,
+        description=(
+            "Link an existing repository by auto-detecting options and writing .reposeed.json."
+        ),
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=Path("."),
+        type=Path,
+        metavar="PATH",
+        help="Existing project directory to link. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=tuple(PROFILES),
+        default=None,
+        help="Override the detected scaffold profile.",
+    )
+    parser.add_argument("--name", default=None, help="Override the detected project name.")
+    parser.add_argument("--python", default=None, help="Override the detected Python version.")
+    parser.add_argument(
+        "--type-mode",
+        choices=TYPE_MODES,
+        default=None,
+        help="Override the detected Pyright type-checking mode.",
+    )
+    parser.add_argument(
+        "--version-format",
+        choices=VERSION_FORMATS,
+        default=None,
+        help="Override the detected initial version format (0.0.0 or 0.0).",
+    )
+    _add_toggle_flags(parser)
+    playwright_group = parser.add_mutually_exclusive_group()
+    playwright_group.add_argument(
+        "--playwright",
+        dest="playwright",
+        action="store_true",
+        default=None,
+        help="Record Playwright E2E support as enabled.",
+    )
+    playwright_group.add_argument(
+        "--no-playwright",
+        dest="playwright",
+        action="store_false",
+        default=None,
+        help="Record Playwright E2E support as disabled.",
+    )
+    docker_group = parser.add_mutually_exclusive_group()
+    docker_group.add_argument(
+        "--docker",
+        dest="docker",
+        action="store_true",
+        default=None,
+        help="Record Docker support as enabled.",
+    )
+    docker_group.add_argument(
+        "--no-docker",
+        dest="docker",
+        action="store_false",
+        default=None,
+        help="Record Docker support as disabled.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing .reposeed.json file.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the formatted .reposeed.json metadata without writing to disk.",
+    )
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Accept detected options without interactive confirmation.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive confirmation prompts.",
+    )
+    return parser
+
+
+def _run_link(args: Sequence[str]) -> int:
+    try:
+        namespace = _link_parser().parse_args(args)
+        target: Path = namespace.path
+        dry_run = bool(namespace.dry_run)
+        force = bool(namespace.force)
+        no_prompt = bool(namespace.no_input or namespace.defaults or dry_run)
     except KeyboardInterrupt:
+        return 130
+
+    from reposeed.link import (
+        LinkError,
+        LinkOverrides,
+        detect_options,
+        run_link,
+        validate_link_target,
+    )
+
+    overrides = LinkOverrides(
+        profile=namespace.profile,
+        name=namespace.name,
+        python=namespace.python,
+        type_mode=namespace.type_mode,
+        no_git=namespace.no_git,
+        no_install_hooks=namespace.no_install_hooks,
+        no_github_actions=namespace.no_github_actions,
+        playwright=namespace.playwright,
+        docker=namespace.docker,
+        version_format=namespace.version_format,
+    )
+
+    try:
+        validate_link_target(target, force=force, dry_run=dry_run)
+        options = detect_options(target, overrides)
+        if not no_prompt and _is_interactive():
+            confirmed = prompt_link_options(options, TYPE_MODES, VERSION_FORMATS)
+            if confirmed is None:
+                print("Aborted.")
+                return 130
+            options = confirmed
+        return run_link(target, options, dry_run=dry_run, force=force)
+    except LinkError as error:
+        return _fail(2, error)
+    except (VersionsError, TemplateError, OSError) as error:
+        return _fail(1, error)
+    except (KeyboardInterrupt, EOFError):
         return 130
 
 
@@ -593,10 +891,34 @@ def _run_create(options: Options, cwd: Path, home: Path) -> int:
     return 0
 
 
+def _run_interactive_prompt(
+    namespace: argparse.Namespace,
+    options: Options,
+    explicit_fields: frozenset[str],
+    cwd: Path,
+    home: Path,
+) -> Options | None:
+    from reposeed.create import validate_profile_tools, validate_target_folder, validate_uv
+
+    runner = SubprocessRunner()
+    validate_target_folder(options, cwd, home)
+    versions = validate_uv(runner)
+    skip_fields = frozenset[str]() if namespace.interactive else explicit_fields
+    return prompt_options(
+        options,
+        TYPE_MODES,
+        VERSION_FORMATS,
+        skip_fields=skip_fields,
+        check_profile_tools=lambda spec: validate_profile_tools(spec, runner, versions),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] in ("check", "diff"):
         return _run_inspect(raw_args[0], raw_args[1:])
+    if raw_args and raw_args[0] == "link":
+        return _run_link(raw_args[1:])
     if raw_args and raw_args[0] == "update":
         return _run_update(raw_args[1:])
 
@@ -605,8 +927,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         namespace = _parser().parse_args(raw_args)
         cwd, home = Path.cwd(), Path.home()
         options = _options_from_namespace(namespace, cwd, home=home)
-        if _should_prompt(namespace) and _is_interactive():
-            prompted = prompt_options(options, TYPE_MODES, VERSION_FORMATS)
+        if namespace.interactive and not _is_interactive():
+            return _fail(2, SetupError("-i/--interactive requires an interactive terminal (TTY)."))
+        explicit_fields = _explicit_fields(namespace)
+        if _should_prompt(namespace, options, explicit_fields) and _is_interactive():
+            prompted = _run_interactive_prompt(namespace, options, explicit_fields, cwd, home)
             if prompted is None:
                 print("Aborted.")
                 return 130
@@ -615,7 +940,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
     except ConfigError as error:
         return _fail(2, error)
-    except OSError as error:
+    except (SetupError, VersionsError, OSError) as error:
         return _fail(1, error)
 
     return _run_create(options, cwd, home)

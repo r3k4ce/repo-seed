@@ -63,10 +63,15 @@ def test_metadata_written_and_deterministic(tmp_path: Path, profile: str) -> Non
     }
 
     metadata = load_metadata(project)
-    assert metadata.schema_version == SCHEMA_VERSION
+    assert metadata.schema_version == SCHEMA_VERSION == 2
     assert metadata.reposeed_version == __version__
     assert metadata.profile == profile
     assert metadata.options == options
+    assert ".editorconfig" in metadata.files
+    assert "scripts/check.py" in metadata.files
+    assert "README.md" not in metadata.files
+    assert "pyproject.toml" not in metadata.files
+    assert "backend/pyproject.toml" not in metadata.files
 
 
 def test_profile_applied_versions_are_scoped(tmp_path: Path) -> None:
@@ -344,3 +349,40 @@ def test_load_metadata_rejects_invalid_exclude(
     (tmp_path / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(MetadataError, match=pattern):
         load_metadata(tmp_path)
+
+
+def test_load_metadata_v1_backward_compatible_and_v2_validates_baselines(tmp_path: Path) -> None:
+    v1_dir = tmp_path / "v1"
+    v1_dir.mkdir()
+    (v1_dir / METADATA_FILE).write_text(json.dumps(_valid_payload()), encoding="utf-8")
+    v1_meta = load_metadata(v1_dir)
+    assert v1_meta.schema_version == 1
+    assert v1_meta.files == {}
+
+    # Schema v2 rejects invalid sha256, corrupt base64/zlib, and mismatched sha256.
+    bad_cases = [
+        (
+            {".editorconfig": {"sha256": "not-a-hash", "content_zlib_b64": "eJw="}},
+            "64-char hex digest",
+        ),
+        (
+            {".editorconfig": {"sha256": "a" * 64, "content_zlib_b64": "!!!not-base64!!!"}},
+            "corrupt",
+        ),
+        (
+            {
+                ".editorconfig": {
+                    "sha256": "a" * 64,
+                    "content_zlib_b64": "eJzzSM3JyVcIzy/KSQEAGAsEHQ==",
+                }
+            },
+            "does not match baseline content",
+        ),
+    ]
+    for index, (files_payload, pattern) in enumerate(bad_cases):
+        bad_dir = tmp_path / f"bad_{index}"
+        bad_dir.mkdir()
+        payload = {**_valid_payload(), "schema_version": 2, "files": files_payload}
+        (bad_dir / METADATA_FILE).write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(MetadataError, match=pattern):
+            load_metadata(bad_dir)

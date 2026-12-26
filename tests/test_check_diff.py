@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 import reposeed.check
+import reposeed.create
 from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE
@@ -308,13 +309,16 @@ def test_only_filter_ignores_customized_starter_files(
 ) -> None:
     project = _scaffold(tmp_path)
     (project / "README.md").write_text("# My customized README\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# modified\n", encoding="utf-8")
     capsys.readouterr()
 
-    # Without --only, README.md drift is reported.
+    # Without --only, starter README.md is skipped while managed .editorconfig drift is reported.
     assert main(["check", str(project)]) == 1
-    assert "README.md (modified)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert ".editorconfig (modified)" in out
+    assert "README.md" not in out
 
-    # With --only focusing on CI / scripts, README.md is ignored.
+    # With --only focusing on CI, .editorconfig is ignored.
     assert main(["check", str(project), "--only", ".github/workflows/ci.yml"]) == 0
     assert capsys.readouterr().out == "No drift detected.\n"
 
@@ -323,6 +327,7 @@ def test_only_filter_ignores_customized_starter_files(
     assert main(["check", str(project), "--only", "scripts/"]) == 1
     out = capsys.readouterr().out
     assert "scripts/check.py (modified)" in out
+    assert ".editorconfig" not in out
     assert "README.md" not in out
 
     # Diff with --only (including Windows-style separator and glob) shows only matched files.
@@ -493,17 +498,17 @@ def test_check_and_diff_respect_persistent_metadata_exclude(
     assert main(["diff", str(project)]) == 0
     assert capsys.readouterr().out == ""
 
-    # Editing a non-excluded file still fails check and still lists excluded files.
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
+    # Editing a non-excluded managed file still fails check and still lists excluded files.
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
     assert main(["check", str(project)]) == 1
     out = capsys.readouterr().out
-    assert "README.md (modified)" in out
+    assert ".editorconfig (modified)" in out
     assert "Dockerfile" in out
     assert "Excluded files (" in out
 
     assert main(["diff", str(project)]) == 0
     diff_out = capsys.readouterr().out
-    assert "--- a/README.md" in diff_out
+    assert "--- a/.editorconfig" in diff_out
     assert "--- a/Dockerfile" not in diff_out
     assert "--- a/scripts/check.py" not in diff_out
     assert "--- a/.github/workflows/ci.yml" not in diff_out
@@ -515,7 +520,7 @@ def test_check_and_diff_cli_exclude_and_precedence_over_only(
     project = _scaffold(tmp_path)
     (project / "scripts/check.py").write_text("# custom check\n", encoding="utf-8")
     (project / "scripts/fix.py").write_text("# custom fix\n", encoding="utf-8")
-    (project / "README.md").write_text("# custom readme\n", encoding="utf-8")
+    (project / ".editorconfig").write_text("# custom editorconfig\n", encoding="utf-8")
     capsys.readouterr()
 
     # Repeatable CLI --exclude ignores matching files without modifying .reposeed.json.
@@ -528,7 +533,7 @@ def test_check_and_diff_cli_exclude_and_precedence_over_only(
                 "--exclude",
                 r"scripts\*.py",
                 "--exclude",
-                "./README.md",
+                "./.editorconfig",
             ]
         )
         == 0
@@ -537,7 +542,7 @@ def test_check_and_diff_cli_exclude_and_precedence_over_only(
     assert "No drift detected." in out
     assert "  scripts/check.py" in out
     assert "  scripts/fix.py" in out
-    assert "  README.md" in out
+    assert "  .editorconfig" in out
     assert (project / METADATA_FILE).read_bytes() == meta_before
 
     # Exclusion takes precedence over --only when a file matches both.
@@ -593,3 +598,137 @@ def test_check_and_diff_cli_exclude_and_precedence_over_only(
     diff_out = capsys.readouterr().out
     assert "--- a/scripts/fix.py" in diff_out
     assert "scripts/check.py" not in diff_out
+
+
+@pytest.mark.parametrize(
+    ("profile", "starter_files"),
+    [
+        (
+            "base",
+            (
+                "src/demo_app/__main__.py",
+                "tests/test_smoke.py",
+                "README.md",
+                "CHANGELOG.md",
+                "AGENTS.md",
+            ),
+        ),
+        (
+            "desktop",
+            (
+                "src/demo_app/__main__.py",
+                "src/demo_app/ui/main_window.py",
+                "tests/test_desktop_smoke.py",
+                "README.md",
+            ),
+        ),
+        (
+            "web",
+            (
+                "backend/src/demo_app_backend/main.py",
+                "frontend/package.json",
+                "frontend/src/App.tsx",
+                "README.md",
+                "AGENTS.md",
+            ),
+        ),
+        (
+            "game",
+            (
+                "backend/src/demo_app_backend/main.py",
+                "frontend/package.json",
+                "frontend/src/game/GameScene.ts",
+                "README.md",
+            ),
+        ),
+    ],
+)
+def test_starter_files_skipped_by_default_and_opt_in_with_only_and_force(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    starter_files: tuple[str, ...],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    for rel in starter_files:
+        (project / rel).write_text("# user customized\n", encoding="utf-8")
+    capsys.readouterr()
+
+    # Default check and diff ignore starter files.
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+    assert main(["diff", str(project)]) == 0
+    assert capsys.readouterr().out == ""
+
+    # Targeting a starter file with --only without --force exits 2.
+    assert main(["check", str(project), "--only", "README.md"]) == 2
+    assert "starter" in capsys.readouterr().err
+
+    # Targeting a starter file with --only + --force inspects it.
+    assert main(["check", str(project), "--only", "README.md", "--force"]) == 1
+    assert "README.md (modified)" in capsys.readouterr().out
+    assert main(["diff", str(project), "--only", "README.md", "--force"]) == 0
+    assert "--- a/README.md" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("subcommand", ["check", "diff"])
+def test_only_unmatched_pattern_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], subcommand: str
+) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", "does-not-exist"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: --only pattern 'does-not-exist' matched no managed files." in captured.err
+
+    # Even if one pattern matches, an unmatched second pattern still fails with exit 2.
+    assert main([subcommand, str(project), "--only", "scripts/check.py", "--only", "nope.py"]) == 2
+    assert "nope.py" in capsys.readouterr().err
+
+
+def test_diff_append_shows_unified_diff_and_expected_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from reposeed.render import read_template
+
+    real_read_template = read_template
+
+    def pin_aware_read_template(name: str) -> str:
+        text = real_read_template(name)
+        if name == "base/pyproject.append.toml":
+            return text + "\n# managed-ruff-pin = __PIN_PY_RUFF__\n"
+        return text
+
+    monkeypatch.setattr(reposeed.create, "read_template", pin_aware_read_template)
+    monkeypatch.setattr(reposeed.check, "read_template", pin_aware_read_template)
+
+    project = _scaffold(tmp_path)
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    # When recorded block == expected block, diff outputs the expected template block.
+    assert main(["diff", str(project), "--only", "pyproject.toml"]) == 0
+    out_same = capsys.readouterr().out
+    assert "# pyproject.toml (append): expected template block not found in target file" in out_same
+    assert "# Expected template block:" in out_same
+    assert "line-length = 100" in out_same
+    assert "-[project]" not in out_same
+
+    # When recorded block != expected block, diff outputs a unified diff between blocks.
+    updated = dict(bundled_versions())
+    old_ruff = updated["PY_RUFF"]
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    assert main(["diff", str(project), "--only", "pyproject.toml"]) == 0
+    out_delta = capsys.readouterr().out
+    assert "--- a/pyproject.toml (recorded block)" in out_delta
+    assert "+++ b/pyproject.toml (expected block)" in out_delta
+    assert f"-# managed-ruff-pin = {old_ruff}" in out_delta
+    assert "+# managed-ruff-pin = 9.9.9" in out_delta
+    assert "-[project]" not in out_delta

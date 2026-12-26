@@ -1,95 +1,101 @@
 """Scaffold metadata persisted in ``.reposeed.json``."""
 
-import errno
+import base64
+import binascii
+import hashlib
 import json
-import os
 import re
-import stat
+import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
 from reposeed import __version__
+from reposeed._paths import (
+    UnsafePathError as UnsafePathError,
+)
+from reposeed._paths import (
+    read_contained_bytes as read_contained_bytes,
+)
+from reposeed._paths import (
+    validate_contained_path,
+)
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
 from reposeed.profiles import PROFILES, Profile, active_files, uses_playwright
-from reposeed.render import read_template, write_file
+from reposeed.render import normalize_lf, read_template, render, write_file
 from reposeed.versions import VersionsError
 
 METADATA_FILE = ".reposeed.json"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 
 _PIN_TOKEN = re.compile(r"__PIN_([A-Z][A-Z0-9_]*)__")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class MetadataError(ValueError):
     """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
 
 
-class UnsafePathError(OSError):
-    """Raised when a repository path traverses a symlink or escapes the root."""
+def delete_contained_file(root_real: Path, rel_path: str | Path) -> bool:
+    """Delete ``rel_path`` under ``root_real`` only if it is a contained regular file.
 
-
-def _validate_contained_path(root_real: Path, rel_path: str | Path) -> Path | None:
-    """Validate ``rel_path`` under ``root_real``, rejecting symlinks and escapes.
-
-    Returns the resolved regular file path, or ``None`` if the target does not exist
-    or is not a regular file.
-    """
-    rel = Path(rel_path)
-    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-
-    current = root_real
-    for part in rel.parts:
-        current = current / part
-        if current.is_symlink():
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.")
-
-    if not current.is_file():
-        return None
-
-    try:
-        resolved = current.resolve(strict=True)
-    except FileNotFoundError:
-        return None
-
-    if not resolved.is_relative_to(root_real):
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-    return resolved
-
-
-def read_contained_bytes(root_real: Path, rel_path: str | Path) -> bytes | None:
-    """Read raw bytes of ``rel_path`` under ``root_real`` without following symlinks.
-
-    Returns ``None`` if the path does not exist or is not a regular file.
+    Returns ``True`` if the file was deleted, or ``False`` if it does not exist.
     Raises ``UnsafePathError`` if any relative path component is a symlink or if
     the resolved path escapes ``root_real``.
     """
-    resolved = _validate_contained_path(root_real, rel_path)
+    resolved = validate_contained_path(root_real, rel_path)
     if resolved is None:
-        return None
+        return False
+    resolved.unlink()
+    return True
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+
+@dataclass(frozen=True)
+class FileBaseline:
+    """Stored baseline snapshot for a managed write-mode template file."""
+
+    sha256: str
+    content_zlib_b64: str
+
+
+def normalize_write_text(text: str) -> str:
+    """Normalize write-mode text to LF endings with a single trailing newline."""
+    return normalize_lf(text).rstrip("\n") + "\n"
+
+
+def sha256_text(text: str) -> str:
+    """Return the hex SHA-256 digest of ``text`` encoded as UTF-8."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def encode_baseline(text: str) -> FileBaseline:
+    """Encode normalized LF text into a ``FileBaseline`` with SHA-256 and zlib+base64."""
+    normalized = normalize_write_text(text)
+    raw = normalized.encode("utf-8")
+    compressed = zlib.compress(raw, level=9)
+    return FileBaseline(
+        sha256=hashlib.sha256(raw).hexdigest(),
+        content_zlib_b64=base64.b64encode(compressed).decode("ascii"),
+    )
+
+
+def decode_baseline(baseline: FileBaseline, *, label: str = "baseline") -> str:
+    """Decode and verify a ``FileBaseline``, raising ``MetadataError`` if corrupt."""
     try:
-        fd = os.open(resolved, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.") from error
-        raise
+        compressed = base64.b64decode(baseline.content_zlib_b64.encode("ascii"), validate=True)
+        raw = zlib.decompress(compressed)
+        text = raw.decode("utf-8")
+    except (ValueError, binascii.Error, zlib.error, UnicodeDecodeError) as error:
+        raise MetadataError(f"{METADATA_FILE}: corrupt {label} baseline data: {error}") from error
+    if hashlib.sha256(raw).hexdigest() != baseline.sha256:
+        raise MetadataError(f"{METADATA_FILE}: {label} sha256 does not match baseline content.")
+    return text
 
-    try:
-        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        os.close(fd)
-        raise
 
-    if not is_reg:
-        os.close(fd)
-        return None
-
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
+def _empty_baselines() -> dict[str, FileBaseline]:
+    return {}
 
 
 @dataclass(frozen=True)
@@ -102,6 +108,7 @@ class Metadata:
     options: Options
     versions: dict[str, str]
     exclude: tuple[str, ...] = ()
+    files: dict[str, FileBaseline] = field(default_factory=_empty_baselines)
 
 
 def normalize_pattern(pattern: str) -> str:
@@ -125,6 +132,28 @@ def normalize_exclude_patterns(
             raise MetadataError(f"{source}: 'exclude' pattern '{item}' must not contain '..'.")
         seen[cleaned] = None
     return tuple(seen)
+
+
+def profile_file_baselines(
+    profile: Profile,
+    options: Options,
+    versions: Mapping[str, str],
+    *,
+    context: Mapping[str, str] | None = None,
+) -> dict[str, FileBaseline]:
+    """Compute baseline snapshots for all active managed write-mode files."""
+    if context is None:
+        from reposeed.create import build_context
+
+        context = build_context(profile, options, versions)
+    baselines: dict[str, FileBaseline] = {}
+    for spec in active_files(profile, options):
+        if spec.mode != "write" or spec.ownership != "managed":
+            continue
+        rel_path = render(spec.dest, context, source=spec.dest)
+        rendered = render(read_template(spec.template), context, source=spec.template)
+        baselines[rel_path] = encode_baseline(rendered)
+    return dict(sorted(baselines.items()))
 
 
 def profile_versions(
@@ -155,17 +184,21 @@ def build_metadata(
     options: Options,
     versions: Mapping[str, str],
     *,
+    context: Mapping[str, str] | None = None,
     exclude: Sequence[str] | None = None,
 ) -> Metadata:
     """Construct the metadata object for a scaffolded repository."""
+    applied_versions = profile_versions(profile, options, versions)
+    resolved_files = profile_file_baselines(profile, options, versions, context=context)
     raw_exclude = options.exclude if exclude is None else exclude
     return Metadata(
         schema_version=SCHEMA_VERSION,
         reposeed_version=__version__,
         profile=profile.name,
         options=options,
-        versions=profile_versions(profile, options, versions),
+        versions=applied_versions,
         exclude=normalize_exclude_patterns(raw_exclude),
+        files=resolved_files,
     )
 
 
@@ -193,6 +226,14 @@ def format_metadata(metadata: Metadata) -> str:
     }
     if metadata.exclude:
         payload["exclude"] = list(metadata.exclude)
+    if metadata.schema_version >= 2:
+        payload["files"] = {
+            rel_path: {
+                "sha256": baseline.sha256,
+                "content_zlib_b64": baseline.content_zlib_b64,
+            }
+            for rel_path, baseline in sorted(metadata.files.items())
+        }
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
@@ -202,10 +243,10 @@ def write_metadata(
     options: Options,
     versions: Mapping[str, str],
     *,
-    exclude: Sequence[str] | None = None,
+    context: Mapping[str, str] | None = None,
 ) -> None:
     """Write ``.reposeed.json`` at ``root`` using normalized UTF-8 LF output."""
-    metadata = build_metadata(profile, options, versions, exclude=exclude)
+    metadata = build_metadata(profile, options, versions, context=context)
     write_file(root / METADATA_FILE, format_metadata(metadata), root=root)
 
 
@@ -299,28 +340,27 @@ def _optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
     return _require_bool(mapping, key)
 
 
-def load_metadata(root: Path) -> Metadata:
-    """Read and validate ``.reposeed.json`` inside ``root``."""
-    data = _read_metadata_dict(root)
+def _parse_files(raw: object) -> dict[str, FileBaseline]:
+    raw_files = _require_mapping(raw, "'files'")
+    files: dict[str, FileBaseline] = {}
+    for rel_path, entry in raw_files.items():
+        if not rel_path.strip():
+            raise MetadataError(f"{METADATA_FILE}: 'files' keys must be non-empty paths.")
+        entry_map = _require_mapping(entry, f"files['{rel_path}']")
+        sha256 = _require_str(entry_map, "sha256")
+        if not _SHA256_RE.match(sha256):
+            raise MetadataError(
+                f"{METADATA_FILE}: files['{rel_path}'].sha256 must be a 64-char hex digest."
+            )
+        content_b64 = _require_str(entry_map, "content_zlib_b64")
+        baseline = FileBaseline(sha256=sha256, content_zlib_b64=content_b64)
+        decode_baseline(baseline, label=f"files['{rel_path}']")
+        files[rel_path] = baseline
+    return files
 
-    schema_version = data.get("schema_version")
-    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
-        raise MetadataError(f"{METADATA_FILE}: 'schema_version' must be an integer.")
-    if schema_version != SCHEMA_VERSION:
-        raise MetadataError(
-            f"{METADATA_FILE}: unsupported schema_version {schema_version} "
-            f"(expected {SCHEMA_VERSION})."
-        )
 
-    reposeed_version = _require_str(data, "reposeed_version")
-    profile_name = _require_str(data, "profile")
-    if profile_name not in PROFILES:
-        known = ", ".join(PROFILES)
-        raise MetadataError(
-            f"{METADATA_FILE}: unknown profile '{profile_name}' (expected one of: {known})."
-        )
-
-    raw_options = _require_mapping(data.get("options"), "'options'")
+def _parse_options(raw: object, profile_name: str) -> Options:
+    raw_options = _require_mapping(raw, "'options'")
     type_mode = _require_str(raw_options, "type_mode")
     if type_mode not in TYPE_MODES:
         known_modes = ", ".join(TYPE_MODES)
@@ -340,7 +380,7 @@ def load_metadata(root: Path) -> Metadata:
                 f"{METADATA_FILE}: invalid options.version_format '{version_format}' "
                 f"(expected one of: {known_formats})."
             )
-    options = Options(
+    return Options(
         name=_require_str(raw_options, "name"),
         python=_require_str(raw_options, "python"),
         type_mode=type_mode,
@@ -353,6 +393,32 @@ def load_metadata(root: Path) -> Metadata:
         docker=docker,
     )
 
+
+def load_metadata(root: Path) -> Metadata:
+    """Read and validate ``.reposeed.json`` inside ``root``."""
+    data = _read_metadata_dict(root)
+
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise MetadataError(f"{METADATA_FILE}: 'schema_version' must be an integer.")
+    if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+        supported = ", ".join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)
+        raise MetadataError(
+            f"{METADATA_FILE}: unsupported schema_version {schema_version} "
+            f"(expected one of: {supported})."
+        )
+
+    reposeed_version = _require_str(data, "reposeed_version")
+    profile_name = _require_str(data, "profile")
+    if profile_name not in PROFILES:
+        known = ", ".join(PROFILES)
+        raise MetadataError(
+            f"{METADATA_FILE}: unknown profile '{profile_name}' (expected one of: {known})."
+        )
+
+    options = _parse_options(data.get("options"), profile_name)
+    files = _parse_files(data.get("files")) if schema_version >= 2 else {}
+
     return Metadata(
         schema_version=schema_version,
         reposeed_version=reposeed_version,
@@ -360,4 +426,5 @@ def load_metadata(root: Path) -> Metadata:
         options=options,
         versions=_parse_versions(data.get("versions")),
         exclude=_parse_exclude(data),
+        files=files,
     )
