@@ -14,7 +14,7 @@ from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE, load_metadata
 from reposeed.profiles import PROFILES
-from reposeed.render import read_template
+from reposeed.render import UnsafePathError, read_template
 from reposeed.versions import bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -437,3 +437,22 @@ def test_update_docker_project_refreshes_dockerfile_and_pins(
     assert load_metadata(project).versions["DOCKER_UV"] == "99.0.0"
     assert main(["check", str(project)]) == 0
     assert capsys.readouterr().out == "No drift detected.\n"
+
+
+def test_apply_update_rejects_symlinked_parent_directory(tmp_path: Path) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# drifted\n", encoding="utf-8")
+    plan = reposeed.update.plan_update(project)
+
+    outside_scripts = tmp_path / "outside_scripts"
+    outside_scripts.mkdir()
+    shutil.rmtree(project / "scripts")
+    try:
+        (project / "scripts").symlink_to(outside_scripts, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    with pytest.raises(UnsafePathError):
+        reposeed.update.apply_update(project, plan)
+
+    assert list(outside_scripts.iterdir()) == []

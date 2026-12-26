@@ -5,6 +5,10 @@ See the README for the current project description and usage.
 
 ## [Unreleased]
 
+### Added
+
+- **`reposeed link [PATH]` subcommand** to adopt existing repositories by auto-detecting profile and options (using only the Python 3.10 standard library), supporting explicit flag overrides, interactive TTY confirmation/editing, `--dry-run` preview, and `--force` overwrite protection when writing `.reposeed.json`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
