@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from reposeed._paths import read_bytes_nofollow, validate_target_path
-from reposeed.metadata import write_metadata
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.naming import (
     DEFAULT_PROJECT_NAME,
     DEFAULT_RUFF_TARGET,
@@ -409,6 +409,7 @@ def _write_files(
             continue
         if tracker is not None:
             tracker.backup(path)
+            tracker.register_path(path)
         if item.mode == "append":
             append_file(path, item.text, root=prepared.root)
         else:
@@ -757,6 +758,32 @@ def _backup_known_files(
         tracker.backup(root / render(spec.dest, context, source=spec.dest))
 
 
+def _watch_scopes(profile: Profile) -> tuple[str, ...]:
+    """Return the directories subprocesses may modify for scoped rollback tracking."""
+    if profile.layout == "split":
+        return ("", BACKEND, FRONTEND, ".git/hooks")
+    return ("", ".git/hooks")
+
+
+def _init_package_init(prepared: _Preflight) -> Path:
+    """Return the package ``__init__.py`` path that ``uv init --package`` creates."""
+    python_dir = _python_dir(prepared.profile, prepared.root)
+    package_key = "PACKAGE_NAME" if prepared.profile.layout == "single" else "BACKEND_PACKAGE_NAME"
+    return python_dir / "src" / prepared.context[package_key] / "__init__.py"
+
+
+def _write_metadata(
+    prepared: _Preflight,
+    options: "Options",
+    tracker: RollbackTracker | None,
+) -> None:
+    metadata_path = prepared.root / METADATA_FILE
+    if tracker is not None:
+        tracker.backup(metadata_path)
+        tracker.register_path(metadata_path)
+    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+
+
 def _sync_tracker(tracker: RollbackTracker | None) -> None:
     if tracker is not None:
         tracker.sync()
@@ -799,13 +826,13 @@ def _scaffold_files_and_deps(
             tracker,
             dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
         )
-        write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+        _write_metadata(prepared, options, tracker)
         _sync_tracker(tracker)
         return
 
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
-    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+    _write_metadata(prepared, options, tracker)
     _sync_tracker(tracker)
 
 
@@ -859,9 +886,10 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.force and not created_root:
             cleanup_incomplete(root, prepared.profile.fresh_paths)
         if not created_root:
-            tracker = RollbackTracker(root)
+            tracker = RollbackTracker(root, watch_scopes=_watch_scopes(prepared.profile))
             tracker.start()
             _backup_known_files(prepared.profile, options, prepared.context, root, tracker)
+            tracker.register_path(_init_package_init(prepared))
         _init_python(prepared.profile, options, prepared.context["PROJECT_NAME"], runner, root)
         if options.skip_if_exists and tracker is not None:
             tracker.restore_backups()
