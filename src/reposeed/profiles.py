@@ -295,12 +295,23 @@ GAME = Profile(
 PROFILES: dict[str, Profile] = {profile.name: profile for profile in (BASE, DESKTOP, WEB, GAME)}
 
 _CI_INSTALL_PLAYWRIGHT = (
+    "      - name: Cache Playwright browsers\n"
+    "        id: playwright-cache\n"
+    "        uses: actions/cache@v4\n"
+    "        with:\n"
+    "          path: ~/.cache/ms-playwright\n"
+    "          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}\n"
+    "\n"
     "      - name: Install Playwright Chromium\n"
     "        working-directory: frontend\n"
     "        run: |\n"
     "          if node -e \"process.exit(require('./package.json')"
     ".scripts['test:e2e'] ? 0 : 1)\"; then\n"
-    "            npx playwright install --with-deps chromium\n"
+    '            if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then\n'
+    "              npx playwright install --with-deps chromium\n"
+    "            else\n"
+    "              npx playwright install-deps chromium\n"
+    "            fi\n"
     "          fi\n"
     "\n"
 )
