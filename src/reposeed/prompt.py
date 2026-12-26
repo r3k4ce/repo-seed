@@ -142,6 +142,59 @@ def prompt_options(
     return chosen
 
 
+def _print_reconfigure_summary(chosen: "Options", profile_spec: Profile) -> None:
+    print("\nSummary:")
+    print(f"  Project name:   {chosen.name}")
+    print(f"  Profile:        {chosen.profile}")
+    print(f"  Python version: {chosen.python}")
+    print(f"  Pyright mode:   {chosen.type_mode}")
+    print(f"  Version format: {chosen.version_format}")
+    print(f"  GitHub Actions: {_format_bool(not chosen.no_github_actions)}")
+    if profile_spec.needs_node:
+        playwright_enabled = uses_playwright(profile_spec, chosen.playwright)
+        print(f"  Playwright E2E: {_format_bool(playwright_enabled)}")
+
+
+def prompt_reconfigure(
+    current: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+) -> "Options | None":
+    """Prompt for mutable post-scaffold options starting from saved values.
+
+    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
+    """
+    profile_spec = PROFILES[current.profile]
+    python = _prompt_python(current.python)
+    type_mode = _prompt_choice("Pyright type mode", type_modes, current.type_mode)
+    version_format = _prompt_choice("Version format", version_formats, current.version_format)
+    github_actions = _prompt_bool(
+        "Generate GitHub Actions workflow?", default=not current.no_github_actions
+    )
+
+    playwright: bool | None = current.playwright
+    if profile_spec.needs_node:
+        current_playwright = uses_playwright(profile_spec, current.playwright)
+        chosen_playwright = _prompt_bool("Add Playwright E2E tests?", default=current_playwright)
+        if chosen_playwright != current_playwright or current.playwright is not None:
+            playwright = chosen_playwright
+
+    chosen = replace(
+        current,
+        python=python,
+        type_mode=type_mode,
+        version_format=version_format,
+        no_github_actions=not github_actions,
+        playwright=playwright,
+    )
+
+    _print_reconfigure_summary(chosen, profile_spec)
+
+    if not _prompt_bool("\nProceed with update?", default=True):
+        return None
+    return chosen
+
+
 def _prompt_link_action() -> str:
     while True:
         raw = input("\nWrite .reposeed.json with these settings? [Y/n/e]: ").strip().lower()

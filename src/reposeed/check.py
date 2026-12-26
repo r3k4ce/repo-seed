@@ -5,7 +5,7 @@ import fnmatch
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from reposeed import __version__
 from reposeed.create import build_context
@@ -13,6 +13,9 @@ from reposeed.metadata import Metadata, load_metadata, profile_versions, read_co
 from reposeed.profiles import PROFILES, active_files
 from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
+
+if TYPE_CHECKING:
+    from reposeed.cli import Options
 
 
 @dataclass(frozen=True)
@@ -56,7 +59,8 @@ def _normalize_pattern(pattern: str) -> str:
     return cleaned.rstrip("/")
 
 
-def _matches_only(rel_path: str, patterns: Sequence[str]) -> bool:
+def matches_only(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Return True if ``rel_path`` matches any ``--only`` pattern (or if none were given)."""
     if not patterns:
         return True
     for raw in patterns:
@@ -136,12 +140,17 @@ def _compute_pin_deltas(
     return pin_deltas
 
 
-def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
+def inspect_repo(
+    root: Path,
+    *,
+    only: Sequence[str] = (),
+    target_options: "Options | None" = None,
+) -> CheckReport:
     """Inspect ``root`` for pin and template drift without modifying any files."""
     metadata = load_metadata(root)
     root_real = root.resolve(strict=True)
     profile = PROFILES[metadata.profile]
-    options = metadata.options
+    options = metadata.options if target_options is None else target_options
     current_versions = bundled_versions()
 
     pin_deltas = (
@@ -155,7 +164,7 @@ def inspect_repo(root: Path, *, only: Sequence[str] = ()) -> CheckReport:
 
     for spec in active_files(profile, options):
         rel_path = render(spec.dest, context, source=spec.dest)
-        if not _matches_only(rel_path, only):
+        if not matches_only(rel_path, only):
             continue
         rendered = render(read_template(spec.template), context, source=spec.template)
         drift = _check_file_drift(root_real, rel_path, spec.mode, rendered)

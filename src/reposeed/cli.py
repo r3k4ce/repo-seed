@@ -17,7 +17,7 @@ from reposeed.config import (
     resolve_defaults,
 )
 from reposeed.profiles import PROFILES
-from reposeed.prompt import prompt_link_options, prompt_options
+from reposeed.prompt import prompt_link_options, prompt_options, prompt_reconfigure
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
@@ -492,6 +492,59 @@ def _update_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow updating a git repository with uncommitted changes.",
     )
+    parser.add_argument(
+        "--python",
+        default=None,
+        help="Override the saved Python version (for example, 3.13 or 3.13.1).",
+    )
+    parser.add_argument(
+        "--type-mode",
+        choices=TYPE_MODES,
+        default=None,
+        help="Override the saved Pyright type-checking strictness.",
+    )
+    parser.add_argument(
+        "--version-format",
+        choices=VERSION_FORMATS,
+        default=None,
+        help="Override the saved initial version format (0.0.0 or 0.0).",
+    )
+    gh_group = parser.add_mutually_exclusive_group()
+    gh_group.add_argument(
+        "--github-actions",
+        dest="no_github_actions",
+        action="store_false",
+        default=None,
+        help="Enable GitHub Actions workflow generation.",
+    )
+    gh_group.add_argument(
+        "--no-github-actions",
+        dest="no_github_actions",
+        action="store_true",
+        default=None,
+        help="Disable GitHub Actions workflow generation and remove unmodified workflow files.",
+    )
+    pw_group = parser.add_mutually_exclusive_group()
+    pw_group.add_argument(
+        "--playwright",
+        dest="playwright",
+        action="store_true",
+        default=None,
+        help="Enable Playwright E2E tests (web/game profiles).",
+    )
+    pw_group.add_argument(
+        "--no-playwright",
+        dest="playwright",
+        action="store_false",
+        default=None,
+        help="Disable Playwright E2E tests and remove unmodified Playwright files (web/game).",
+    )
+    parser.add_argument(
+        "-i",
+        "--reconfigure",
+        action="store_true",
+        help="Interactively reconfigure mutable project options before updating.",
+    )
     return parser
 
 
@@ -502,19 +555,51 @@ def _run_update(args: Sequence[str]) -> int:
         dry_run = bool(namespace.dry_run)
         only: list[str] = namespace.only
         allow_dirty = bool(namespace.allow_dirty)
+        reconfigure = bool(namespace.reconfigure)
     except KeyboardInterrupt:
         return 130
 
-    from reposeed.metadata import MetadataError
-    from reposeed.update import UpdateError, run_update
+    from reposeed.metadata import MetadataError, load_metadata
+    from reposeed.update import (
+        OptionOverrides,
+        UpdateError,
+        resolve_target_options,
+        run_update,
+    )
+
+    overrides = OptionOverrides(
+        python=namespace.python,
+        type_mode=namespace.type_mode,
+        version_format=namespace.version_format,
+        no_github_actions=namespace.no_github_actions,
+        playwright=namespace.playwright,
+    )
 
     try:
-        return run_update(target, only=only, dry_run=dry_run, allow_dirty=allow_dirty)
+        if reconfigure and not _is_interactive():
+            raise UpdateError("--reconfigure requires an interactive terminal.")
+        target_options: Options | None = None
+        if overrides.has_any or reconfigure:
+            metadata = load_metadata(target)
+            target_options = resolve_target_options(metadata, overrides)
+            if reconfigure:
+                prompted = prompt_reconfigure(target_options, TYPE_MODES, VERSION_FORMATS)
+                if prompted is None:
+                    print("Aborted.")
+                    return 130
+                target_options = prompted
+        return run_update(
+            target,
+            only=only,
+            dry_run=dry_run,
+            allow_dirty=allow_dirty,
+            target_options=target_options,
+        )
     except MetadataError as error:
         return _fail(2, error)
     except (UpdateError, VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         return 130
 
 
