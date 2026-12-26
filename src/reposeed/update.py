@@ -414,9 +414,9 @@ def apply_update(root: Path, plan: UpdatePlan) -> None:
             continue
         target = root / action.path
         if action.mode == "append" and action.kind == "create":
-            append_file(target, action.content)
+            append_file(target, action.content, root=root)
         else:
-            write_file(target, action.content)
+            write_file(target, action.content, root=root)
 
     if plan.refresh_metadata:
         metadata = plan.report.metadata

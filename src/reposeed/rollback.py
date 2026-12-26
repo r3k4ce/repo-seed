@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from reposeed._paths import resolve_safe_relative
+from reposeed.render import write_file
 
 MARKER_NAME = ".reposeed-incomplete"
 
@@ -16,13 +17,67 @@ MARKER_NAME = ".reposeed-incomplete"
 def _snapshot_paths(root: Path) -> set[str]:
     """Return relative POSIX paths of all files, symlinks and directories below ``root``."""
     found: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        base = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            rel = (base / name).relative_to(root).as_posix()
-            if rel != MARKER_NAME:
-                found.add(rel)
+    stack: list[tuple[str, str]] = [(os.fspath(root), "")]
+    while stack:
+        current_dir, prefix = stack.pop()
+        try:
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    rel = f"{prefix}{entry.name}"
+                    if rel == MARKER_NAME:
+                        continue
+                    found.add(rel)
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_dir = False
+                    if is_dir:
+                        stack.append((entry.path, f"{rel}/"))
+        except OSError:
+            continue
     return found
+
+
+def _normalize_watch_scopes(watch_scopes: Sequence[str]) -> tuple[str, ...]:
+    """Normalize watch scope relative paths (``"."`` and ``""`` map to ``""``)."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in watch_scopes:
+        scope = raw.strip().strip("/")
+        if scope == ".":
+            scope = ""
+        if scope not in seen:
+            seen.add(scope)
+            normalized.append(scope)
+    return tuple(normalized)
+
+
+def _join_rel(root_str: str, rel: str) -> str:
+    """Join a POSIX relative path onto ``root_str`` using native OS separators."""
+    if not rel:
+        return root_str
+    return os.path.join(root_str, *rel.split("/"))
+
+
+def _lstat_mode(path: str) -> int | None:
+    """Return ``st_mode`` for ``path`` via ``os.lstat``, or ``None`` if absent/inaccessible."""
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return None
+
+
+def _has_symlink_ancestor(root: Path, parts: tuple[str, ...]) -> bool:
+    """Return ``True`` if any parent segment strictly below ``root`` is a symlink or unreadable."""
+    ancestor = root
+    for part in parts[:-1]:
+        ancestor = ancestor / part
+        try:
+            if ancestor.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _safe_relative(root: Path, rel: str) -> Path | None:
@@ -148,61 +203,209 @@ def cleanup_incomplete(root: Path, fresh_paths: Sequence[str]) -> None:
 class RollbackTracker:
     """Tracks newly created paths and pre-existing file backups for in-place rollback."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, watch_scopes: Sequence[str] | None = None) -> None:
         self.root = root
+        self._root_str = os.fspath(root)
         self.marker = root / MARKER_NAME
-        self._preexisting: set[str] = set()
+        self._watch_scopes: tuple[str, ...] | None = (
+            None if watch_scopes is None else _normalize_watch_scopes(watch_scopes)
+        )
+        self._full_preexisting: set[str] | None = None
+        self._scope_baselines: dict[str, set[str] | None] = {}
+        self._preexisting_cache: dict[str, bool] = {}
         self._created: list[str] = []
         self._created_set: set[str] = set()
+        self._dirty = False
         self._backups: dict[str, bytes] = {}
 
-    def start(self) -> None:
-        """Snapshot pre-existing entries in ``root`` and write the in-progress marker."""
-        self._preexisting = _snapshot_paths(self.root)
-        self._write_marker(self._created)
-
-    def is_preexisting(self, path: Path) -> bool:
-        """Return whether ``path`` existed below ``root`` when ``start()`` ran."""
+    def _rel_posix(self, path: Path) -> str | None:
         try:
             rel = path.relative_to(self.root).as_posix()
         except ValueError:
+            return None
+        return None if not rel or rel == "." else rel
+
+    def _is_tracked_or_under_tracked(self, rel: str) -> bool:
+        if rel in self._created_set:
+            return True
+        idx = rel.find("/")
+        while idx != -1:
+            if rel[:idx] in self._created_set:
+                return True
+            idx = rel.find("/", idx + 1)
+        return False
+
+    def _baseline_scope(self, scope: str) -> None:
+        if scope and _has_symlink_ancestor(self.root, tuple(scope.split("/"))):
+            self._scope_baselines[scope] = None
+            return
+        scope_path = _join_rel(self._root_str, scope)
+        mode = _lstat_mode(scope_path)
+        if mode is None:
+            self._scope_baselines[scope] = None
+            if scope:
+                self._preexisting_cache[scope] = False
+            return
+        if scope:
+            self._preexisting_cache[scope] = True
+        if not stat.S_ISDIR(mode):
+            self._scope_baselines[scope] = None
+            return
+        names: set[str] = set()
+        try:
+            with os.scandir(scope_path) as entries:
+                for entry in entries:
+                    if not scope and entry.name == MARKER_NAME:
+                        continue
+                    names.add(entry.name)
+        except OSError:
+            self._scope_baselines[scope] = None
+            return
+        self._scope_baselines[scope] = names
+
+    def start(self) -> None:
+        """Record pre-existing state for ``root`` and write the in-progress marker."""
+        if self._watch_scopes is None:
+            self._full_preexisting = _snapshot_paths(self.root)
+        else:
+            self._scope_baselines.clear()
+            self._preexisting_cache.clear()
+            for scope in self._watch_scopes:
+                self._baseline_scope(scope)
+        self._write_marker(self._created)
+        self._dirty = False
+
+    def _is_rel_preexisting(self, rel: str) -> bool:
+        if self._watch_scopes is None:
+            return self._full_preexisting is not None and rel in self._full_preexisting
+        cached = self._preexisting_cache.get(rel)
+        if cached is not None:
+            return cached
+        if self._is_tracked_or_under_tracked(rel):
+            self._preexisting_cache[rel] = False
             return False
-        return rel in self._preexisting
+        root_baseline = self._scope_baselines.get("")
+        if root_baseline is not None and rel.split("/", 1)[0] not in root_baseline:
+            self._preexisting_cache[rel] = False
+            return False
+        parent, _, name = rel.rpartition("/")
+        if parent in self._scope_baselines:
+            baseline = self._scope_baselines[parent]
+            existed = baseline is not None and name in baseline
+            self._preexisting_cache[rel] = existed
+            return existed
+        existed = _lstat_mode(_join_rel(self._root_str, rel)) is not None
+        self._preexisting_cache[rel] = existed
+        return existed
+
+    def is_preexisting(self, path: Path) -> bool:
+        """Return whether ``path`` existed below ``root`` before scaffolding mutated it."""
+        rel = self._rel_posix(path)
+        if rel is None:
+            return False
+        return self._is_rel_preexisting(rel)
 
     def backup(self, path: Path) -> None:
         """Back up ``path`` if it existed before scaffolding and has not been backed up yet."""
-        try:
-            rel = path.relative_to(self.root).as_posix()
-        except ValueError:
+        rel = self._rel_posix(path)
+        if rel is None or rel in self._backups:
             return
-        if rel not in self._preexisting or rel in self._backups:
+        if not self._is_rel_preexisting(rel):
             return
-        if path.is_file() and not path.is_symlink():
+        mode = _lstat_mode(os.fspath(path))
+        if mode is not None and stat.S_ISREG(mode):
             self._backups[rel] = path.read_bytes()
 
+    def _highest_new_ancestor(self, rel: str) -> str | None:
+        parts = rel.split("/")
+        last_index = len(parts) - 1
+        prefix = ""
+        for index, part in enumerate(parts):
+            prefix = f"{prefix}/{part}" if prefix else part
+            if prefix in self._created_set:
+                return None
+            if self._is_rel_preexisting(prefix):
+                if index < last_index:
+                    mode = _lstat_mode(_join_rel(self._root_str, prefix))
+                    if mode is not None and stat.S_ISLNK(mode):
+                        return None
+                continue
+            return prefix
+        return None
+
+    def register_path(self, path: Path) -> None:
+        """Record ``path`` (or its highest non-preexisting parent dir) before writing to disk."""
+        rel = self._rel_posix(path)
+        if rel is None or rel == MARKER_NAME:
+            return
+        highest = self._highest_new_ancestor(rel)
+        if highest is not None:
+            self._created_set.add(highest)
+            self._created.append(highest)
+            self._dirty = True
+
+    def _discover_created_full(self) -> set[str]:
+        discovered: set[str] = set()
+        preexisting = self._full_preexisting or set()
+        stack: list[tuple[str, str]] = [(self._root_str, "")]
+        while stack:
+            current_dir, prefix = stack.pop()
+            try:
+                with os.scandir(current_dir) as entries:
+                    for entry in entries:
+                        rel = f"{prefix}{entry.name}"
+                        if rel == MARKER_NAME:
+                            continue
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            is_dir = False
+                        if is_dir:
+                            if rel in preexisting:
+                                stack.append((entry.path, f"{rel}/"))
+                            elif rel not in self._created_set:
+                                discovered.add(rel)
+                        elif rel not in preexisting and rel not in self._created_set:
+                            discovered.add(rel)
+            except OSError:
+                continue
+        return discovered
+
+    def _scan_baselined_scope(self, scope: str, baseline: set[str], discovered: set[str]) -> None:
+        prefix = f"{scope}/" if scope else ""
+        try:
+            with os.scandir(_join_rel(self._root_str, scope)) as entries:
+                for entry in entries:
+                    if (not scope and entry.name == MARKER_NAME) or entry.name in baseline:
+                        continue
+                    rel = f"{prefix}{entry.name}"
+                    if rel not in self._created_set:
+                        discovered.add(rel)
+        except OSError:
+            return
+
+    def _discover_scope_entries(self, scope: str, discovered: set[str]) -> None:
+        if scope and (
+            self._is_tracked_or_under_tracked(scope)
+            or _has_symlink_ancestor(self.root, tuple(scope.split("/")))
+        ):
+            return
+        baseline = self._scope_baselines.get(scope)
+        if baseline is None:
+            if scope and _lstat_mode(_join_rel(self._root_str, scope)) is not None:
+                highest = self._highest_new_ancestor(scope)
+                if highest is not None:
+                    discovered.add(highest)
+            return
+        self._scan_baselined_scope(scope, baseline, discovered)
+
     def _discover_created(self) -> bool:
-        discovered: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(self.root, topdown=True, followlinks=False):
-            rel_base = Path(dirpath).relative_to(self.root)
-            prefix = "" if rel_base == Path(".") else f"{rel_base.as_posix()}/"
-            kept_dirs: list[str] = []
-            for name in dirnames:
-                rel = f"{prefix}{name}"
-                if rel == MARKER_NAME:
-                    continue
-                if rel in self._preexisting:
-                    kept_dirs.append(name)
-                elif rel not in self._created_set:
-                    discovered.append(rel)
-            dirnames[:] = kept_dirs
-            for name in filenames:
-                rel = f"{prefix}{name}"
-                if (
-                    rel != MARKER_NAME
-                    and rel not in self._preexisting
-                    and rel not in self._created_set
-                ):
-                    discovered.append(rel)
+        if self._watch_scopes is None:
+            discovered = self._discover_created_full()
+        else:
+            discovered: set[str] = set()
+            for scope in self._watch_scopes:
+                self._discover_scope_entries(scope, discovered)
 
         if not discovered:
             return False
@@ -213,12 +416,14 @@ class RollbackTracker:
 
     def _write_marker(self, created: Sequence[str]) -> None:
         payload = json.dumps({"created": list(created)}, indent=2) + "\n"
-        self.marker.write_text(payload, encoding="utf-8", newline="\n")
+        write_file(self.marker, payload, root=self.root)
 
     def sync(self) -> None:
         """Record any newly created files and directories to the in-progress marker."""
-        if self._discover_created():
+        discovered = self._discover_created()
+        if discovered or self._dirty:
             self._write_marker(self._created)
+            self._dirty = False
 
     def restore_backups(self) -> None:
         """Restore all backed-up pre-existing files to their original contents."""

@@ -17,7 +17,7 @@ from reposeed.config import (
     resolve_defaults,
 )
 from reposeed.profiles import PROFILES
-from reposeed.prompt import prompt_options, prompt_reconfigure
+from reposeed.prompt import prompt_link_options, prompt_options, prompt_reconfigure
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
@@ -123,6 +123,7 @@ def _parser() -> argparse.ArgumentParser:
             "subcommands:\n"
             "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
             "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project.\n"
+            "  reposeed link [PATH]    Link an existing repository by generating .reposeed.json.\n"
             "  reposeed update [PATH]  Apply template and pin updates to a generated project."
         ),
     )
@@ -602,6 +603,145 @@ def _run_update(args: Sequence[str]) -> int:
         return 130
 
 
+def _link_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed link",
+        allow_abbrev=False,
+        description=(
+            "Link an existing repository by auto-detecting options and writing .reposeed.json."
+        ),
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default=Path("."),
+        type=Path,
+        metavar="PATH",
+        help="Existing project directory to link. Defaults to the current directory.",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=tuple(PROFILES),
+        default=None,
+        help="Override the detected scaffold profile.",
+    )
+    parser.add_argument("--name", default=None, help="Override the detected project name.")
+    parser.add_argument("--python", default=None, help="Override the detected Python version.")
+    parser.add_argument(
+        "--type-mode",
+        choices=TYPE_MODES,
+        default=None,
+        help="Override the detected Pyright type-checking mode.",
+    )
+    parser.add_argument(
+        "--version-format",
+        choices=VERSION_FORMATS,
+        default=None,
+        help="Override the detected initial version format (0.0.0 or 0.0).",
+    )
+    _add_toggle_flags(parser)
+    playwright_group = parser.add_mutually_exclusive_group()
+    playwright_group.add_argument(
+        "--playwright",
+        dest="playwright",
+        action="store_true",
+        default=None,
+        help="Record Playwright E2E support as enabled.",
+    )
+    playwright_group.add_argument(
+        "--no-playwright",
+        dest="playwright",
+        action="store_false",
+        default=None,
+        help="Record Playwright E2E support as disabled.",
+    )
+    docker_group = parser.add_mutually_exclusive_group()
+    docker_group.add_argument(
+        "--docker",
+        dest="docker",
+        action="store_true",
+        default=None,
+        help="Record Docker support as enabled.",
+    )
+    docker_group.add_argument(
+        "--no-docker",
+        dest="docker",
+        action="store_false",
+        default=None,
+        help="Record Docker support as disabled.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing .reposeed.json file.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the formatted .reposeed.json metadata without writing to disk.",
+    )
+    parser.add_argument(
+        "--defaults",
+        action="store_true",
+        help="Accept detected options without interactive confirmation.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive confirmation prompts.",
+    )
+    return parser
+
+
+def _run_link(args: Sequence[str]) -> int:
+    try:
+        namespace = _link_parser().parse_args(args)
+        target: Path = namespace.path
+        dry_run = bool(namespace.dry_run)
+        force = bool(namespace.force)
+        no_prompt = bool(namespace.no_input or namespace.defaults or dry_run)
+    except KeyboardInterrupt:
+        return 130
+
+    from reposeed.link import (
+        LinkError,
+        LinkOverrides,
+        detect_options,
+        run_link,
+        validate_link_target,
+    )
+
+    overrides = LinkOverrides(
+        profile=namespace.profile,
+        name=namespace.name,
+        python=namespace.python,
+        type_mode=namespace.type_mode,
+        no_git=namespace.no_git,
+        no_install_hooks=namespace.no_install_hooks,
+        no_github_actions=namespace.no_github_actions,
+        playwright=namespace.playwright,
+        docker=namespace.docker,
+        version_format=namespace.version_format,
+    )
+
+    try:
+        validate_link_target(target, force=force, dry_run=dry_run)
+        options = detect_options(target, overrides)
+        if not no_prompt and _is_interactive():
+            confirmed = prompt_link_options(options, TYPE_MODES, VERSION_FORMATS)
+            if confirmed is None:
+                print("Aborted.")
+                return 130
+            options = confirmed
+        return run_link(target, options, dry_run=dry_run, force=force)
+    except LinkError as error:
+        return _fail(2, error)
+    except (VersionsError, TemplateError, OSError) as error:
+        return _fail(1, error)
+    except (KeyboardInterrupt, EOFError):
+        return 130
+
+
 def _run_create(options: Options, cwd: Path, home: Path) -> int:
     from reposeed.create import ScaffoldError, create  # imported late so tests can replace it
 
@@ -624,6 +764,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] in ("check", "diff"):
         return _run_inspect(raw_args[0], raw_args[1:])
+    if raw_args and raw_args[0] == "link":
+        return _run_link(raw_args[1:])
     if raw_args and raw_args[0] == "update":
         return _run_update(raw_args[1:])
 

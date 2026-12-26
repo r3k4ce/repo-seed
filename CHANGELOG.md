@@ -8,6 +8,7 @@ See the README for the current project description and usage.
 ### Added
 
 - **Option overrides and interactive reconfiguration in `reposeed update`**: added `--python`, `--type-mode`, `--version-format`, `--github-actions`/`--no-github-actions`, `--playwright`/`--no-playwright`, and `--reconfigure`/`-i` flags to evolve mutable post-scaffold options, preview option/file deltas in `--dry-run`, safely delete unmodified deactivated conditional files (flagging locally edited ones as conflicts with symlink-safe containment), print dependency sync reminders when pins change, and persist updated options to `.reposeed.json`.
+- **`reposeed link [PATH]` subcommand** to adopt existing repositories by auto-detecting profile and options (using only the Python 3.10 standard library), supporting explicit flag overrides, interactive TTY confirmation/editing, `--dry-run` preview, and `--force` overwrite protection when writing `.reposeed.json`.
 
 ## [0.2.0] - 2026-12-25
 

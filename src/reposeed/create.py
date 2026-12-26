@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from reposeed.metadata import write_metadata
+from reposeed._paths import read_bytes_nofollow, validate_target_path
+from reposeed.metadata import METADATA_FILE, write_metadata
 from reposeed.naming import (
     DEFAULT_PROJECT_NAME,
     DEFAULT_RUFF_TARGET,
@@ -213,7 +214,8 @@ def _check_existing_dir(root: Path, *, force: bool, skip_if_exists: bool = False
         raise SetupError(f"Target path exists and is not a directory: {root}")
     if force:
         return
-    if (root / MARKER_NAME).exists():
+    marker = root / MARKER_NAME
+    if marker.exists() or marker.is_symlink():
         raise SetupError(
             f"{MARKER_NAME} exists from an incomplete run. "
             "Run reposeed --force to clean up and retry."
@@ -407,6 +409,7 @@ def _write_files(
             continue
         if tracker is not None:
             tracker.backup(path)
+            tracker.register_path(path)
         if item.mode == "append":
             append_file(path, item.text, root=prepared.root)
         else:
@@ -416,9 +419,12 @@ def _write_files(
 def _install_hooks(profile: Profile, options: "Options", runner: Runner, root: Path) -> None:
     if options.no_git or options.no_install_hooks:
         return
+    validate_target_path(root / ".git", root)
     if not (root / ".git").is_dir():
         _warn("No .git directory found. Skipping hook installation.")
         return
+    if profile.layout == "split":
+        validate_target_path(root / BACKEND, root)
     message, commands = _HOOKS[profile.hooks]
     _say(message)
     for command in commands:
@@ -442,31 +448,38 @@ def _init_python_command(profile: Profile, options: "Options", project: str) -> 
     return init
 
 
-def _set_initial_pyproject_version(pyproject: Path, version: str) -> None:
+def _set_initial_pyproject_version(pyproject: Path, version: str, *, root: Path) -> None:
+    validate_target_path(pyproject, root)
     if not pyproject.is_file():
         return
-    text = pyproject.read_bytes().decode("utf-8")
+    text = read_bytes_nofollow(pyproject).decode("utf-8")
     updated = text.replace('version = "0.1.0"', f'version = "{version}"', 1)
     if updated != text:
-        write_file(pyproject, updated)
+        write_file(pyproject, updated, root=root)
 
 
 def _init_python(
     profile: Profile, options: "Options", project: str, runner: Runner, root: Path
 ) -> None:
+    if profile.layout == "split":
+        validate_target_path(root / BACKEND, root)
+    if not options.no_git:
+        validate_target_path(root / ".git", root)
     init = _init_python_command(profile, options, project)
     runner.run(init, root)
     _set_initial_pyproject_version(
-        _python_dir(profile, root) / "pyproject.toml", options.version_format
+        _python_dir(profile, root) / "pyproject.toml", options.version_format, root=root
     )
     if profile.layout == "single":
         return
     # The repository is the root folder, so git is set up here only after uv init succeeds.
-    if not options.no_git and not (root / ".git").exists():
-        if runner.which("git") is None:
-            _warn("git was not found on PATH. Skipping git init.")
-        else:
-            runner.run(["git", "init"], root)
+    if not options.no_git:
+        validate_target_path(root / ".git", root)
+        if not (root / ".git").exists():
+            if runner.which("git") is None:
+                _warn("git was not found on PATH. Skipping git init.")
+            else:
+                runner.run(["git", "init"], root)
 
 
 def _frontend_commands(profile: Profile, *, playwright: bool) -> list[_PlannedCommand]:
@@ -498,6 +511,8 @@ def _install_backend(
             return
         if add.message:
             _say_step(add.message, runner, split)
+        if profile.layout == "split":
+            validate_target_path(python_dir, prepared.root)
         _run_command(
             runner,
             _uv_add_command(add, prepared.versions, frozen=index < last_uv_add),
@@ -589,6 +604,7 @@ def _install_frontend(
         if split.cancel.is_set():
             return
         _say_step("Installing frontend dependencies...", runner, split)
+        validate_target_path(frontend, root)
         _run_command(
             runner,
             ["npm", "install", "--no-audit", "--legacy-peer-deps"],
@@ -599,6 +615,7 @@ def _install_frontend(
         if split.cancel.is_set():
             return
         _say_step("Installing Playwright Chromium...", runner, split)
+        validate_target_path(frontend, root)
         _run_command(
             runner,
             ["npm", "exec", "playwright", "install", "chromium"],
@@ -634,6 +651,8 @@ def _wait_first_error(
 
 def _install_split_dependencies(prepared: _Preflight, runner: Runner, *, playwright: bool) -> None:
     profile = prepared.profile
+    validate_target_path(prepared.root / BACKEND, prepared.root)
+    validate_target_path(prepared.root / FRONTEND, prepared.root)
     cancel = threading.Event()
     output_lock = threading.Lock()
     backend_split = _SplitContext(prefix=BACKEND, cancel=cancel, output_lock=output_lock)
@@ -739,6 +758,32 @@ def _backup_known_files(
         tracker.backup(root / render(spec.dest, context, source=spec.dest))
 
 
+def _watch_scopes(profile: Profile) -> tuple[str, ...]:
+    """Return the directories subprocesses may modify for scoped rollback tracking."""
+    if profile.layout == "split":
+        return ("", BACKEND, FRONTEND, ".git/hooks")
+    return ("", ".git/hooks")
+
+
+def _init_package_init(prepared: _Preflight) -> Path:
+    """Return the package ``__init__.py`` path that ``uv init --package`` creates."""
+    python_dir = _python_dir(prepared.profile, prepared.root)
+    package_key = "PACKAGE_NAME" if prepared.profile.layout == "single" else "BACKEND_PACKAGE_NAME"
+    return python_dir / "src" / prepared.context[package_key] / "__init__.py"
+
+
+def _write_metadata(
+    prepared: _Preflight,
+    options: "Options",
+    tracker: RollbackTracker | None,
+) -> None:
+    metadata_path = prepared.root / METADATA_FILE
+    if tracker is not None:
+        tracker.backup(metadata_path)
+        tracker.register_path(metadata_path)
+    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+
+
 def _sync_tracker(tracker: RollbackTracker | None) -> None:
     if tracker is not None:
         tracker.sync()
@@ -781,13 +826,13 @@ def _scaffold_files_and_deps(
             tracker,
             dest_predicate=lambda dest: not dest.startswith(frontend_prefix),
         )
-        write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+        _write_metadata(prepared, options, tracker)
         _sync_tracker(tracker)
         return
 
     _install_backend(prepared, runner, tracker=tracker)
     _write_files(prepared, options, tracker)
-    write_metadata(prepared.root, prepared.profile, options, prepared.versions)
+    _write_metadata(prepared, options, tracker)
     _sync_tracker(tracker)
 
 
@@ -841,9 +886,10 @@ def create(options: "Options", runner: Runner, cwd: Path, home: Path) -> None:
         if options.force and not created_root:
             cleanup_incomplete(root, prepared.profile.fresh_paths)
         if not created_root:
-            tracker = RollbackTracker(root)
+            tracker = RollbackTracker(root, watch_scopes=_watch_scopes(prepared.profile))
             tracker.start()
             _backup_known_files(prepared.profile, options, prepared.context, root, tracker)
+            tracker.register_path(_init_package_init(prepared))
         _init_python(prepared.profile, options, prepared.context["PROJECT_NAME"], runner, root)
         if options.skip_if_exists and tracker is not None:
             tracker.restore_backups()

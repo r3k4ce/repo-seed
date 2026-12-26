@@ -58,8 +58,8 @@ def _format_bool(value: bool) -> str:
     return "yes" if value else "no"
 
 
-def _print_summary(chosen: "Options", profile_spec: Profile) -> None:
-    print("\nSummary:")
+def _print_summary(chosen: "Options", profile_spec: Profile, *, title: str = "Summary:") -> None:
+    print(f"\n{title}")
     print(f"  Project name:   {chosen.name}")
     print(f"  Profile:        {chosen.profile}")
     print(f"  Python version: {chosen.python}")
@@ -74,15 +74,11 @@ def _print_summary(chosen: "Options", profile_spec: Profile) -> None:
         print(f"  Docker:         {_format_bool(chosen.docker)}")
 
 
-def prompt_options(
+def _collect_options(
     defaults: "Options",
     type_modes: Sequence[str],
-    version_formats: Sequence[str] = ("0.0.0", "0.0"),
-) -> "Options | None":
-    """Prompt the user step-by-step for scaffold options and confirm before running.
-
-    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
-    """
+    version_formats: Sequence[str],
+) -> "Options":
     name = _prompt_text("Project name", defaults.name)
 
     print("\nAvailable profiles:")
@@ -101,20 +97,20 @@ def prompt_options(
         "Generate GitHub Actions workflow?", default=not defaults.no_github_actions
     )
     profile_spec = PROFILES[profile]
-    playwright: bool | None = defaults.playwright
+    playwright: bool | None = defaults.playwright if profile_spec.needs_node else None
     if profile_spec.needs_node:
         playwright = _prompt_bool(
             "Add Playwright E2E tests?",
             default=uses_playwright(profile_spec, defaults.playwright),
         )
-    docker: bool | None = defaults.docker
+    docker: bool | None = defaults.docker if profile_spec.supports_docker else None
     if profile_spec.supports_docker:
         docker = _prompt_bool(
             "Add Docker support?",
             default=uses_docker(profile_spec, defaults.docker),
         )
 
-    chosen = replace(
+    return replace(
         defaults,
         name=name,
         python=python,
@@ -128,7 +124,18 @@ def prompt_options(
         docker=docker,
     )
 
-    _print_summary(chosen, profile_spec)
+
+def prompt_options(
+    defaults: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+) -> "Options | None":
+    """Prompt the user step-by-step for scaffold options and confirm before running.
+
+    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
+    """
+    chosen = _collect_options(defaults, type_modes, version_formats)
+    _print_summary(chosen, PROFILES[chosen.profile])
 
     if not _prompt_bool("\nProceed with scaffolding?", default=True):
         return None
@@ -184,5 +191,36 @@ def prompt_reconfigure(
     _print_reconfigure_summary(chosen, profile_spec)
 
     if not _prompt_bool("\nProceed with update?", default=True):
+        return None
+    return chosen
+
+
+def _prompt_link_action() -> str:
+    while True:
+        raw = input("\nWrite .reposeed.json with these settings? [Y/n/e]: ").strip().lower()
+        if not raw or raw in ("y", "yes"):
+            return "yes"
+        if raw in ("n", "no"):
+            return "no"
+        if raw in ("e", "edit"):
+            return "edit"
+        print("Please answer 'y', 'n', or 'e' to edit.")
+
+
+def prompt_link_options(
+    detected: "Options",
+    type_modes: Sequence[str],
+    version_formats: Sequence[str] = ("0.0.0", "0.0"),
+) -> "Options | None":
+    """Display detected link settings and prompt to confirm, edit, or abort."""
+    _print_summary(detected, PROFILES[detected.profile], title="Detected settings:")
+    action = _prompt_link_action()
+    if action == "yes":
+        return detected
+    if action == "no":
+        return None
+    chosen = _collect_options(detected, type_modes, version_formats)
+    _print_summary(chosen, PROFILES[chosen.profile])
+    if not _prompt_bool("\nWrite .reposeed.json?", default=True):
         return None
     return chosen

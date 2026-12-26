@@ -15,7 +15,7 @@ from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE, load_metadata
 from reposeed.profiles import PROFILES
-from reposeed.render import read_template
+from reposeed.render import UnsafePathError, read_template
 from reposeed.versions import bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -758,3 +758,22 @@ def test_update_only_with_option_flags_preserves_metadata(
     assert 'pythonVersion = "3.13"' in (project / "pyproject.toml").read_text(encoding="utf-8")
     assert (project / METADATA_FILE).read_bytes() == meta_before
     assert load_metadata(project).options.python == "3.12"
+
+
+def test_apply_update_rejects_symlinked_parent_directory(tmp_path: Path) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# drifted\n", encoding="utf-8")
+    plan = reposeed.update.plan_update(project)
+
+    outside_scripts = tmp_path / "outside_scripts"
+    outside_scripts.mkdir()
+    shutil.rmtree(project / "scripts")
+    try:
+        (project / "scripts").symlink_to(outside_scripts, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not supported in this environment")
+
+    with pytest.raises(UnsafePathError):
+        reposeed.update.apply_update(project, plan)
+
+    assert list(outside_scripts.iterdir()) == []
