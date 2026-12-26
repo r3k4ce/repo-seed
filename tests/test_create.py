@@ -2245,7 +2245,12 @@ def test_web_with_playwright_installs_and_wires_e2e(tmp_path: Path) -> None:
     assert "    npm --prefix frontend exec playwright install chromium\n" in readme
 
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/cache@v4" in ci
+    assert "~/.cache/ms-playwright" in ci
+    assert "playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}" in ci
     assert "Install Playwright Chromium" in ci
+    assert "npx playwright install --with-deps chromium" in ci
+    assert "npx playwright install-deps chromium" in ci
     assert "npm run test" in ci
     assert "npm run test:e2e" in ci
 
@@ -2280,6 +2285,8 @@ def test_game_without_playwright_omits_e2e(tmp_path: Path) -> None:
     assert "playwright" not in readme
 
     ci = (project / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/cache@v4" not in ci
+    assert "~/.cache/ms-playwright" not in ci
     assert "Install Playwright Chromium" not in ci
     assert "test:e2e" not in ci
 

@@ -1,18 +1,21 @@
 """Scaffold metadata persisted in ``.reposeed.json``."""
 
-import errno
 import json
-import os
 import re
-import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from reposeed import __version__
+from reposeed._paths import (
+    UnsafePathError as UnsafePathError,
+)
+from reposeed._paths import (
+    read_contained_bytes as read_contained_bytes,
+)
 from reposeed.cli import DEFAULT_VERSION_FORMAT, TYPE_MODES, VERSION_FORMATS, Options
-from reposeed.profiles import PROFILES, Profile, include_file, uses_docker, uses_playwright
+from reposeed.profiles import PROFILES, Profile, active_files, uses_playwright
 from reposeed.render import read_template, write_file
 from reposeed.versions import VersionsError
 
@@ -24,72 +27,6 @@ _PIN_TOKEN = re.compile(r"__PIN_([A-Z][A-Z0-9_]*)__")
 
 class MetadataError(ValueError):
     """Raised when ``.reposeed.json`` is missing, unreadable, or invalid."""
-
-
-class UnsafePathError(OSError):
-    """Raised when a repository path traverses a symlink or escapes the root."""
-
-
-def _validate_contained_path(root_real: Path, rel_path: str | Path) -> Path | None:
-    """Validate ``rel_path`` under ``root_real``, rejecting symlinks and escapes.
-
-    Returns the resolved regular file path, or ``None`` if the target does not exist
-    or is not a regular file.
-    """
-    rel = Path(rel_path)
-    if rel.is_absolute() or not rel.parts or ".." in rel.parts:
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-
-    current = root_real
-    for part in rel.parts:
-        current = current / part
-        if current.is_symlink():
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.")
-
-    if not current.is_file():
-        return None
-
-    try:
-        resolved = current.resolve(strict=True)
-    except FileNotFoundError:
-        return None
-
-    if not resolved.is_relative_to(root_real):
-        raise UnsafePathError(f"Refusing to read path outside repository root: {rel_path}")
-    return resolved
-
-
-def read_contained_bytes(root_real: Path, rel_path: str | Path) -> bytes | None:
-    """Read raw bytes of ``rel_path`` under ``root_real`` without following symlinks.
-
-    Returns ``None`` if the path does not exist or is not a regular file.
-    Raises ``UnsafePathError`` if any relative path component is a symlink or if
-    the resolved path escapes ``root_real``.
-    """
-    resolved = _validate_contained_path(root_real, rel_path)
-    if resolved is None:
-        return None
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(resolved, flags)
-    except OSError as error:
-        if error.errno == errno.ELOOP:
-            raise UnsafePathError(f"Refusing to follow symlink '{rel_path}'.") from error
-        raise
-
-    try:
-        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        os.close(fd)
-        raise
-
-    if not is_reg:
-        os.close(fd)
-        return None
-
-    with os.fdopen(fd, "rb") as handle:
-        return handle.read()
 
 
 @dataclass(frozen=True)
@@ -110,20 +47,11 @@ def profile_versions(
     keys: set[str] = {"UV_MIN"}
     if profile.needs_node:
         keys.add("NODE_MIN")
-    playwright_enabled = uses_playwright(profile, options.playwright)
-    docker_enabled = uses_docker(profile, options.docker)
-    if playwright_enabled:
+    if uses_playwright(profile, options.playwright):
         keys.add("NPM_PLAYWRIGHT_TEST")
     for add in profile.uv_adds:
         keys.update(add.pins)
-    for spec in profile.files:
-        if not include_file(
-            spec,
-            no_github_actions=options.no_github_actions,
-            playwright=playwright_enabled,
-            docker=docker_enabled,
-        ):
-            continue
+    for spec in active_files(profile, options):
         for text in (read_template(spec.template), spec.dest):
             keys.update(_PIN_TOKEN.findall(text))
 
