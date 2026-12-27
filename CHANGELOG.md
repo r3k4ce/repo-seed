@@ -7,6 +7,7 @@ See the README for the current project description and usage.
 
 ### Added
 
+- **Interactive update review for `reposeed update`**: TTY runs now preview planned file changes, dependency syncs, and metadata refreshes before modifying disk, offering `[y]es`, `[n]o`, `[d]iff` (unified diffs + deletion notices), and `[s]elect` (per-file `[y]es`/`[n]o`/`[d]iff`/`[a]ll`/`[q]uit` review with partial-update metadata preservation), plus `-y`/`--yes` and `--no-input` bypass flags and a single final confirmation when combined with `--reconfigure`.
 - **Persistent exclude patterns**: Optional `exclude` list in `.reposeed.json` (omitted when empty) plus repeatable `--exclude PATTERN` flags on `reposeed`, `reposeed check`, `reposeed diff`, and `reposeed update`, and `--save-exclude` on `reposeed update` to persist CLI exclusions while refreshing metadata pins and version.
 - **Ownership tiers (`managed` vs `starter`)**: `FileSpec.ownership` marks starter source files, starter tests, `README.md`, `CHANGELOG.md`, `AGENTS.md`, `frontend/package.json`, `frontend/index.html`, and `frontend/src/api/schema.d.ts` as `starter` across all four profiles (`base`, `desktop`, `web`, `game`). Default `reposeed check`, `reposeed diff`, and `reposeed update` skip `starter` files unless explicitly opted in with `--only` + `--force`.
 - **Schema v2 `.reposeed.json` per-file baselines**: stores normalized LF SHA-256 hashes and zlib-compressed base64 baseline snapshots for all active managed write-mode files, while maintaining backward compatibility with `schema_version = 1` repositories.

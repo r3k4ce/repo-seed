@@ -1286,3 +1286,386 @@ def test_update_option_overrides_preserve_local_edits_with_schema_v2(
     assert meta.options.python == "3.13"
     assert meta.options.playwright is True
     assert ".editorconfig" in meta.files
+
+
+def _set_tty(monkeypatch: pytest.MonkeyPatch, *, stdin: bool, stdout: bool) -> None:
+    monkeypatch.setattr(reposeed.cli.sys.stdin, "isatty", lambda: stdin)
+    monkeypatch.setattr(reposeed.cli.sys.stdout, "isatty", lambda: stdout)
+
+
+def _forbid_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(_prompt: str = "") -> str:
+        raise AssertionError("must not prompt")
+
+    monkeypatch.setattr("builtins.input", _boom)
+
+
+def test_help_documents_update_confirmation_bypass_flags(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        main(["update", "--help"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert "-y" in out
+    assert "--yes" in out
+    assert "--no-input" in out
+
+
+def test_update_interactive_tty_confirm_and_abort(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    before = tree(project)
+    capsys.readouterr()
+
+    # Invalid input re-prompts, then 'n' aborts with exit code 130 without touching disk.
+    abort_answers = iter(["invalid", "", "n"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(abort_answers))
+    assert main(["update", str(project)]) == 130
+    abort_out = capsys.readouterr().out
+    assert "Planned template updates:" in abort_out
+    assert "create  .editorconfig" in abort_out
+    assert "Please answer 'y' (yes), 'n' (no), 'd' (diff), or 's' (select)." in abort_out
+    assert "Aborted." in abort_out
+    assert tree(project) == before
+
+    # Answering 'y' applies the update.
+    monkeypatch.setattr("builtins.input", lambda _p="": "y")
+    assert main(["update", str(project)]) == 0
+    apply_out = capsys.readouterr().out
+    assert "Planned template updates:" in apply_out
+    assert "Applying template updates:" in apply_out
+    assert "created  .editorconfig" in apply_out
+    assert (project / ".editorconfig").is_file()
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), EOFError()], ids=["sigint", "eof"])
+def test_update_interactive_cancel_at_top_prompt_exits_130(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    before = tree(project)
+    capsys.readouterr()
+
+    def _raise(_prompt: str = "") -> str:
+        raise error
+
+    monkeypatch.setattr("builtins.input", _raise)
+    assert main(["update", str(project)]) == 130
+    out = capsys.readouterr().out
+    assert "Aborted." in out
+    assert tree(project) == before
+
+
+def test_update_interactive_diff_shows_unified_diffs_and_deletions_then_reprompts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False, python="3.12"))
+    (project / ".editorconfig").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    answers = iter(["d", "y"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project), "--python", "3.13", "--no-github-actions"]) == 0
+    out = capsys.readouterr().out
+
+    # Unified diff for created file, append diff for pyproject.toml, and deletion notice for CI.
+    assert "+++ b/.editorconfig" in out
+    assert "pyproject.toml" in out
+    assert "# .github/workflows/ci.yml (delete): file will be deleted" in out
+    assert "created  .editorconfig" in out
+    assert "deleted  .github/workflows/ci.yml" in out
+    assert not (project / ".github/workflows/ci.yml").exists()
+    assert (project / ".editorconfig").is_file()
+
+
+def test_update_interactive_select_partial_skips_metadata_and_uv_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    (project / ".gitattributes").unlink()
+    # Local-only edit produces a 'keep' action which must NOT be prompted in select mode.
+    (project / "scripts/check.py").write_text("# local tweak\n", encoding="utf-8")
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    # Enter select mode: inspect diff on first file, accept it, then skip second file.
+    answers = iter(["s", "d", "invalid", "y", "n"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project)]) == 0
+    out = capsys.readouterr().out
+
+    assert "[1/2]" in out
+    assert "[2/2]" in out
+    assert "scripts/check.py" in out
+    assert "kept unchanged (partial update with interactive selection)" in out
+    assert (project / ".editorconfig").is_file() or (project / ".gitattributes").is_file()
+    assert not ((project / ".editorconfig").is_file() and (project / ".gitattributes").is_file())
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert uv_calls == []
+
+
+def test_update_interactive_select_all_applies_remaining_and_refreshes_when_none_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    (project / ".gitattributes").unlink()
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    answers = iter(["s", "a"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project)]) == 0
+    capsys.readouterr()
+
+    assert (project / ".editorconfig").is_file()
+    assert (project / ".gitattributes").is_file()
+    assert uv_calls == [(("uv", "add", "--dev", "ruff==9.9.9"), project)]
+    assert load_metadata(project).versions["PY_RUFF"] == "9.9.9"
+
+
+def test_update_interactive_select_skip_all_aborts_without_disk_or_uv_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    (project / ".gitattributes").unlink()
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    before = tree(project)
+    capsys.readouterr()
+
+    answers = iter(["s", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project)]) == 130
+    assert "Aborted." in capsys.readouterr().out
+    assert tree(project) == before
+    assert uv_calls == []
+
+
+@pytest.mark.parametrize(
+    "second_input",
+    ["q", KeyboardInterrupt(), EOFError()],
+    ids=["quit", "sigint", "eof"],
+)
+def test_update_interactive_select_quit_or_interrupt_aborts_entire_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    second_input: str | BaseException,
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    (project / ".gitattributes").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    before = tree(project)
+    capsys.readouterr()
+
+    inputs: list[str | BaseException] = ["s", "y", second_input]
+    idx = 0
+
+    def _fake_input(_prompt: str = "") -> str:
+        nonlocal idx
+        val = inputs[idx]
+        idx += 1
+        if isinstance(val, BaseException):
+            raise val
+        return val
+
+    monkeypatch.setattr("builtins.input", _fake_input)
+    assert main(["update", str(project)]) == 130
+    assert "Aborted." in capsys.readouterr().out
+    assert tree(project) == before
+
+
+def test_update_interactive_select_skipping_conflict_returns_exit_0(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    edited_ci = ci_path.read_text(encoding="utf-8") + "\n# local edit\n"
+    ci_path.write_text(edited_ci, encoding="utf-8")
+    (project / ".editorconfig").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    meta_before = (project / METADATA_FILE).read_bytes()
+    capsys.readouterr()
+
+    # Plan has .editorconfig (create) and ci.yml (conflict from --no-github-actions).
+    # Accept .editorconfig, skip the conflict on ci.yml -> exit 0, partial metadata kept.
+    answers = iter(["s", "y", "d", "n"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project), "--no-github-actions"]) == 0
+    out = capsys.readouterr().out
+    assert "created  .editorconfig" in out
+    assert "deactivated conditional file was modified locally" in out
+    assert (project / ".editorconfig").is_file()
+    assert ci_path.read_text(encoding="utf-8") == edited_ci
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+
+
+def test_update_interactive_select_with_no_file_changes_reprompts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    meta_path = project / METADATA_FILE
+    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_data["reposeed_version"] = "0.1.0"
+    meta_path.write_text(json.dumps(meta_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    answers = iter(["d", "s", "y"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+    assert main(["update", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "No file diffs to display." in out
+    assert "No file changes to select." in out
+    assert load_metadata(project).reposeed_version == reposeed.__version__
+
+
+@pytest.mark.parametrize("flag", ["-y", "--yes", "--no-input"])
+def test_update_bypass_flags_skip_prompt_and_preserve_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, no_github_actions=False))
+    (project / ".editorconfig").unlink()
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    _forbid_input(monkeypatch)
+
+    # Clean update returns 0 without prompting.
+    assert main(["update", str(project), flag]) == 0
+    assert (project / ".editorconfig").is_file()
+
+    # Conflict update returns 1 without prompting.
+    ci_path = project / ".github/workflows/ci.yml"
+    ci_path.write_text(ci_path.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    assert main(["update", str(project), "--no-github-actions", flag]) == 1
+
+
+@pytest.mark.parametrize(
+    ("stdin_tty", "stdout_tty"),
+    [(False, False), (True, False), (False, True)],
+    ids=["neither-tty", "stdin-only", "stdout-only"],
+)
+def test_update_non_tty_applies_without_prompting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdin_tty: bool,
+    stdout_tty: bool,
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").unlink()
+    _set_tty(monkeypatch, stdin=stdin_tty, stdout=stdout_tty)
+    _forbid_input(monkeypatch)
+
+    assert main(["update", str(project)]) == 0
+    assert (project / ".editorconfig").is_file()
+
+
+def test_update_tty_does_not_prompt_on_dry_run_noop_or_dirty_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path)
+    _init_git_repo(project)
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    _forbid_input(monkeypatch)
+
+    # 1. Clean no-op project never prompts.
+    assert main(["update", str(project)]) == 0
+    assert "Already up to date." in capsys.readouterr().out
+
+    # 2. --dry-run never prompts even when changes exist.
+    (project / ".editorconfig").unlink()
+    assert main(["update", str(project), "--dry-run"]) == 0
+    assert "Dry run: no files will be modified." in capsys.readouterr().out
+
+    # 3. Dirty git tree fails fast before prompting.
+    assert main(["update", str(project)]) == 1
+    assert "uncommitted git changes" in capsys.readouterr().err
+
+
+def test_update_reconfigure_uses_single_final_confirmation_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile="base"))
+    monkeypatch.setattr(reposeed.cli, "_is_interactive", lambda: True)
+    capsys.readouterr()
+
+    prompts_seen: list[str] = []
+    # Base profile has 4 option prompts (python, type_mode, version_format, github_actions),
+    # followed by exactly ONE final confirmation prompt ('Apply update? [y/n/d/s]: ').
+    answers = iter(["3.13", "", "", "y", "y"])
+
+    def _capture_input(prompt: str = "") -> str:
+        prompts_seen.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", _capture_input)
+    assert main(["update", str(project), "--reconfigure"]) == 0
+    capsys.readouterr()
+
+    assert len(prompts_seen) == 5
+    assert prompts_seen[-1].strip() == "Apply update? [y/n/d/s]:"
+    assert not any("Proceed with update?" in p for p in prompts_seen)
+    assert load_metadata(project).options.python == "3.13"
