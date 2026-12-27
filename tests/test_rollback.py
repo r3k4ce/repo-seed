@@ -566,3 +566,119 @@ def test_rollback_tracker_rollback_suppresses_marker_symlink_without_outside_wri
     assert tracker.rollback() is False
     assert outside_backup.read_text(encoding="utf-8") == "original outside\n"
     assert not outside_marker.exists()
+
+
+def test_temp_backup_tracker_snapshots_restores_deleted_and_cleans_up(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    existing = root / "config.toml"
+    existing.write_bytes(b"original = true\n")
+    nested = root / "sub" / "deleted.txt"
+    nested.parent.mkdir()
+    nested.write_bytes(b"restore me\x00\xff\n")
+
+    tracker = RollbackTracker(root, watch_scopes=(), temp_backups=True)
+    tracker.start()
+    tracker.backup(existing)
+    tracker.backup(nested)
+    new_file = root / "fresh" / "deep" / "created.txt"
+    tracker.register_path(new_file)
+    tracker.sync()
+
+    backup_dir = tracker.backup_dir
+    assert backup_dir is not None
+    assert backup_dir.is_dir()
+    assert not backup_dir.is_relative_to(root)
+    assert tracker._backups == {}
+    assert len(list(backup_dir.iterdir())) == 2
+
+    # Mutate, delete (including parent dir), and create new nested files.
+    existing.write_bytes(b"corrupted = true\n")
+    nested.unlink()
+    nested.parent.rmdir()
+    new_file.parent.mkdir(parents=True)
+    new_file.write_bytes(b"temporary\n")
+
+    assert tracker.rollback() is True
+    assert existing.read_bytes() == b"original = true\n"
+    assert nested.read_bytes() == b"restore me\x00\xff\n"
+    assert not (root / "fresh").exists()
+    assert not (root / MARKER_NAME).exists()
+    assert not backup_dir.exists()
+    assert tracker.backup_dir is None
+    assert tracker.rollback_errors == ()
+
+
+def test_temp_backup_tracker_commit_cleans_marker_and_backup_dir(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "file.txt"
+    target.write_bytes(b"before\n")
+
+    tracker = RollbackTracker(root, watch_scopes=(), temp_backups=True)
+    tracker.start()
+    tracker.backup(target)
+    backup_dir = tracker.backup_dir
+    assert backup_dir is not None
+    assert backup_dir.is_dir()
+    assert (root / MARKER_NAME).is_file()
+
+    target.write_bytes(b"after\n")
+    tracker.commit()
+
+    assert target.read_bytes() == b"after\n"
+    assert not (root / MARKER_NAME).exists()
+    assert not backup_dir.exists()
+    assert tracker.backup_dir is None
+
+
+def test_temp_backup_tracker_rejects_symlinks_on_backup_and_restore(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_secret = outside / "secret.txt"
+    outside_secret.write_bytes(b"outside secret\n")
+    outside_dir_file = outside / "dir_secret.txt"
+    outside_dir_file.write_bytes(b"outside dir\n")
+
+    leaf_link = root / "leaf_link.txt"
+    _symlink_or_skip(leaf_link, outside_secret)
+    dir_link = root / "dir_link"
+    _symlink_or_skip(dir_link, outside, target_is_directory=True)
+
+    real_file = root / "real.txt"
+    real_file.write_bytes(b"real original\n")
+    real_sub = root / "sub"
+    real_sub.mkdir()
+    nested_file = real_sub / "nested.txt"
+    nested_file.write_bytes(b"nested original\n")
+
+    tracker = RollbackTracker(root, watch_scopes=(), temp_backups=True)
+    tracker.start()
+    # Backing up leaf symlink or through symlinked directory must be rejected (no snapshot).
+    tracker.backup(leaf_link)
+    tracker.backup(dir_link / "dir_secret.txt")
+    assert tracker.backup_dir is None
+
+    # Back up legitimate files, then replace them with symlinks before rollback.
+    tracker.backup(real_file)
+    tracker.backup(nested_file)
+    backup_dir = tracker.backup_dir
+    assert backup_dir is not None
+
+    real_file.unlink()
+    _symlink_or_skip(real_file, outside_secret)
+    nested_file.unlink()
+    real_sub.rmdir()
+    _symlink_or_skip(real_sub, outside, target_is_directory=True)
+
+    assert tracker.rollback() is False
+    assert outside_secret.read_bytes() == b"outside secret\n"
+    assert outside_dir_file.read_bytes() == b"outside dir\n"
+    assert (root / MARKER_NAME).is_file()
+    assert backup_dir.is_dir()
+    assert len(tracker.rollback_errors) == 2
+
+    # Clean up preserved temp backup dir after assertions.
+    reposeed.rollback._remove_tree(backup_dir)
