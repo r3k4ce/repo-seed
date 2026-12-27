@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 
 import reposeed.check
 import reposeed.create
+from reposeed import __version__
 from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE
@@ -346,6 +348,12 @@ def test_subcommand_help(capsys: pytest.CaptureFixture[str], subcommand: str) ->
     assert f"reposeed {subcommand}" in out
     assert "--only" in out
     assert "--exclude" in out
+    assert "--json" in out
+    if subcommand == "diff":
+        assert "--exit-code" in out
+        assert "-e" in out
+    else:
+        assert "--exit-code" not in out
 
 
 def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
@@ -732,3 +740,296 @@ def test_diff_append_shows_unified_diff_and_expected_block(
     assert f"-# managed-ruff-pin = {old_ruff}" in out_delta
     assert "+# managed-ruff-pin = 9.9.9" in out_delta
     assert "-[project]" not in out_delta
+
+
+@pytest.mark.parametrize("flag", ["--exit-code", "-e"])
+def test_check_rejects_exit_code_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str
+) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as info:
+        main(["check", str(project), flag])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "unrecognized arguments" in captured.err
+
+
+@pytest.mark.parametrize("flag", ["--exit-code", "-e"])
+def test_diff_exit_code_clean_and_drifted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+
+    # Clean repo exits 0 with empty stdout.
+    assert main(["diff", str(project), flag]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    # Pin drift exits 1 with --exit-code / -e, and 0 by default.
+    updated = dict(bundled_versions())
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+
+    assert main(["diff", str(project)]) == 0
+    assert "PY_RUFF" in capsys.readouterr().out
+
+    assert main(["diff", str(project), flag]) == 1
+    assert "PY_RUFF" in capsys.readouterr().out
+
+    # File drift only also exits 1 with --exit-code / -e, and 0 by default.
+    monkeypatch.setattr(reposeed.check, "bundled_versions", bundled_versions)
+    (project / ".editorconfig").write_text("# modified\n", encoding="utf-8")
+
+    assert main(["diff", str(project)]) == 0
+    assert "--- a/.editorconfig" in capsys.readouterr().out
+
+    assert main(["diff", str(project), flag]) == 1
+    assert "--- a/.editorconfig" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("profile", list(PROFILES))
+@pytest.mark.parametrize(
+    ("subcommand", "extra_args"),
+    [
+        ("check", ["--json"]),
+        ("diff", ["--json"]),
+        ("diff", ["--json", "--exit-code"]),
+        ("diff", ["--json", "-e"]),
+    ],
+)
+def test_json_clean_all_profiles(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    subcommand: str,
+    extra_args: list[str],
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), *extra_args]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload == {
+        "schema_version": 1,
+        "command": subcommand,
+        "profile": profile,
+        "recorded_version": __version__,
+        "current_version": __version__,
+        "has_drift": False,
+        "pin_deltas": [],
+        "file_drifts": [],
+        "excluded_files": [],
+    }
+
+
+def test_check_json_drifted_payload_and_omits_raw_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / "scripts/check.py").write_text("# local edit\n", encoding="utf-8")
+    (project / ".editorconfig").unlink()
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+
+    updated = dict(bundled_versions())
+    old_ruff = updated["PY_RUFF"]
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    capsys.readouterr()
+
+    assert main(["check", str(project), "--json", "--exclude", ".github/workflows/ci.yml"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == 1
+    assert payload["command"] == "check"
+    assert payload["profile"] == "base"
+    assert payload["recorded_version"] == __version__
+    assert payload["current_version"] == __version__
+    assert payload["has_drift"] is True
+    assert payload["pin_deltas"] == [
+        {"key": "PY_RUFF", "recorded": old_ruff, "current": "9.9.9"},
+    ]
+    assert payload["excluded_files"] == [".github/workflows/ci.yml"]
+
+    drifts_by_path = {entry["path"]: entry for entry in payload["file_drifts"]}
+    assert set(drifts_by_path) == {"scripts/check.py", ".editorconfig", "pyproject.toml"}
+    assert drifts_by_path["scripts/check.py"] == {
+        "path": "scripts/check.py",
+        "mode": "write",
+        "status": "modified",
+        "change_kind": "local_only",
+    }
+    assert drifts_by_path[".editorconfig"] == {
+        "path": ".editorconfig",
+        "mode": "write",
+        "status": "missing",
+        "change_kind": "missing",
+    }
+    assert drifts_by_path["pyproject.toml"] == {
+        "path": "pyproject.toml",
+        "mode": "append",
+        "status": "modified",
+        "change_kind": "unknown_baseline",
+    }
+    for entry in payload["file_drifts"]:
+        assert set(entry) == {"path", "mode", "status", "change_kind"}
+
+
+def test_diff_json_drifted_payload_and_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    ci = project / ".github/workflows/ci.yml"
+    ci.write_text(
+        ci.read_text(encoding="utf-8").replace("name: ci", "name: custom-ci"),
+        encoding="utf-8",
+    )
+    (project / ".editorconfig").unlink()
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace("line-length = 100", "line-length = 88"),
+        encoding="utf-8",
+    )
+
+    updated = dict(bundled_versions())
+    old_ruff = updated["PY_RUFF"]
+    updated["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated)
+    capsys.readouterr()
+
+    before = tree(project)
+    assert main(["diff", str(project), "--json", "--exclude", "scripts/fix.py"]) == 0
+    assert tree(project) == before
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+    payload = json.loads(captured.out)
+    assert payload["schema_version"] == 1
+    assert payload["command"] == "diff"
+    assert payload["has_drift"] is True
+    assert payload["pin_deltas"] == [
+        {"key": "PY_RUFF", "recorded": old_ruff, "current": "9.9.9"},
+    ]
+    assert payload["excluded_files"] == ["scripts/fix.py"]
+
+    drifts_by_path = {entry["path"]: entry for entry in payload["file_drifts"]}
+    assert set(drifts_by_path) == {
+        ".github/workflows/ci.yml",
+        ".editorconfig",
+        "pyproject.toml",
+    }
+    for entry in payload["file_drifts"]:
+        assert set(entry) == {"path", "mode", "status", "change_kind", "diff"}
+
+    ci_entry = drifts_by_path[".github/workflows/ci.yml"]
+    assert ci_entry["change_kind"] == "local_only"
+    assert "--- a/.github/workflows/ci.yml" in ci_entry["diff"]
+    assert "-name: custom-ci" in ci_entry["diff"]
+    assert "+name: ci" in ci_entry["diff"]
+
+    editorconfig_entry = drifts_by_path[".editorconfig"]
+    assert editorconfig_entry["status"] == "missing"
+    assert editorconfig_entry["change_kind"] == "missing"
+    assert "--- /dev/null" in editorconfig_entry["diff"]
+    assert "+++ b/.editorconfig" in editorconfig_entry["diff"]
+
+    pyproject_entry = drifts_by_path["pyproject.toml"]
+    assert pyproject_entry["mode"] == "append"
+    assert "# pyproject.toml (append): expected template block not found" in pyproject_entry["diff"]
+
+    # Combined --json --exit-code and --json -e return 1 on drift with the same JSON payload.
+    for flag in ("--exit-code", "-e"):
+        assert main(["diff", str(project), "--json", "--exclude", "scripts/fix.py", flag]) == 1
+        combined = capsys.readouterr()
+        assert combined.err == ""
+        assert json.loads(combined.out) == payload
+
+
+def test_json_filters_clean_after_exclusion(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    (project / ".editorconfig").write_text("# modified\n", encoding="utf-8")
+    capsys.readouterr()
+
+    for args in (
+        ["check", str(project), "--only", ".editorconfig", "--exclude", ".editorconfig", "--json"],
+        ["diff", str(project), "--only", ".editorconfig", "--exclude", ".editorconfig", "--json"],
+        [
+            "diff",
+            str(project),
+            "--only",
+            ".editorconfig",
+            "--exclude",
+            ".editorconfig",
+            "--json",
+            "--exit-code",
+        ],
+    ):
+        assert main(args) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["has_drift"] is False
+        assert payload["pin_deltas"] == []
+        assert payload["file_drifts"] == []
+        assert payload["excluded_files"] == [".editorconfig"]
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "extra_args"),
+    [
+        ("check", ["--json"]),
+        ("diff", ["--json"]),
+        ("diff", ["--json", "--exit-code"]),
+    ],
+)
+def test_json_error_cases_report_on_stderr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    subcommand: str,
+    extra_args: list[str],
+) -> None:
+    # Missing metadata -> exit 2, empty stdout, error on stderr.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main([subcommand, str(empty), *extra_args]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Missing .reposeed.json" in captured.err
+
+    # Unmatched --only filter -> exit 2, empty stdout, error on stderr.
+    project = _scaffold(tmp_path)
+    capsys.readouterr()
+    assert main([subcommand, str(project), "--only", "does-not-exist", *extra_args]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: --only pattern 'does-not-exist' matched no managed files." in captured.err
+
+    # Symlink runtime error -> exit 1, empty stdout, error on stderr.
+    secret = tmp_path / "outside.txt"
+    secret.write_text("secret\n", encoding="utf-8")
+    editorconfig = project / ".editorconfig"
+    editorconfig.unlink()
+    _make_symlink(editorconfig, secret)
+    capsys.readouterr()
+
+    assert main([subcommand, str(project), "--only", ".editorconfig", *extra_args]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error: Refusing to follow symlink" in captured.err

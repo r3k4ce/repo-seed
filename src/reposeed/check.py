@@ -2,6 +2,7 @@
 
 import difflib
 import fnmatch
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,10 +27,23 @@ from reposeed.render import normalize_lf, read_template, render
 from reposeed.versions import bundled_versions
 
 ChangeKind = Literal["missing", "local_only", "upstream_only", "both_changed", "unknown_baseline"]
+InspectCommand = Literal["check", "diff"]
+REPORT_SCHEMA_VERSION = 1
 
 
 class FilterError(ValueError):
     """Raised when an ``--only`` filter pattern matches no active files."""
+
+
+@dataclass(frozen=True)
+class InspectOptions:
+    """Options controlling ``reposeed check`` and ``reposeed diff`` execution."""
+
+    only: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    include_starter: bool = False
+    json_output: bool = False
+    exit_code: bool = False
 
 
 @dataclass(frozen=True)
@@ -395,6 +409,26 @@ def _format_append_diff(drift: FileDrift) -> str:
     return f"{header}\n# Expected template block:\n{drift.expected.rstrip(chr(10))}"
 
 
+def _format_write_diff(drift: FileDrift) -> str:
+    fromfile = "/dev/null" if drift.status == "missing" else f"a/{drift.path}"
+    tofile = f"b/{drift.path}"
+    diff_lines = list(
+        difflib.unified_diff(
+            drift.actual.splitlines(keepends=True),
+            drift.expected.splitlines(keepends=True),
+            fromfile=fromfile,
+            tofile=tofile,
+        )
+    )
+    return "".join(diff_lines).rstrip("\n")
+
+
+def _format_file_diff(drift: FileDrift) -> str:
+    if drift.mode == "write":
+        return _format_write_diff(drift)
+    return _format_append_diff(drift)
+
+
 def format_diff_report(report: CheckReport) -> str:
     """Format pin delta table and unified diffs for ``reposeed diff``."""
     sections: list[str] = []
@@ -402,48 +436,80 @@ def format_diff_report(report: CheckReport) -> str:
     if report.pin_deltas:
         sections.append(_format_pin_table(report.pin_deltas))
 
-    for drift in report.file_drifts:
-        if drift.mode == "write":
-            fromfile = "/dev/null" if drift.status == "missing" else f"a/{drift.path}"
-            tofile = f"b/{drift.path}"
-            diff_lines = list(
-                difflib.unified_diff(
-                    drift.actual.splitlines(keepends=True),
-                    drift.expected.splitlines(keepends=True),
-                    fromfile=fromfile,
-                    tofile=tofile,
-                )
-            )
-            sections.append("".join(diff_lines).rstrip("\n"))
-        else:
-            sections.append(_format_append_diff(drift))
+    sections.extend(_format_file_diff(drift) for drift in report.file_drifts)
 
     return "\n\n".join(sections)
 
 
-def run_check(
-    root: Path,
-    *,
-    only: Sequence[str] = (),
-    exclude: Sequence[str] = (),
-    include_starter: bool = False,
-) -> int:
+def report_to_dict(report: CheckReport, *, command: InspectCommand) -> dict[str, object]:
+    """Build the versioned JSON-serializable payload for ``check`` or ``diff``."""
+    include_diff = command == "diff"
+    file_drifts: list[dict[str, object]] = []
+    for drift in report.file_drifts:
+        entry: dict[str, object] = {
+            "path": drift.path,
+            "mode": drift.mode,
+            "status": drift.status,
+            "change_kind": drift.change_kind,
+        }
+        if include_diff:
+            entry["diff"] = _format_file_diff(drift)
+        file_drifts.append(entry)
+
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "command": command,
+        "profile": report.metadata.profile,
+        "recorded_version": report.metadata.reposeed_version,
+        "current_version": report.current_version,
+        "has_drift": report.has_drift,
+        "pin_deltas": [
+            {
+                "key": delta.key,
+                "recorded": delta.recorded,
+                "current": delta.current,
+            }
+            for delta in report.pin_deltas
+        ],
+        "file_drifts": file_drifts,
+        "excluded_files": list(report.excluded_files),
+    }
+
+
+def format_json_report(report: CheckReport, *, command: InspectCommand) -> str:
+    """Serialize a ``CheckReport`` as formatted JSON."""
+    return json.dumps(report_to_dict(report, command=command), indent=2)
+
+
+def run_check(root: Path, options: InspectOptions | None = None) -> int:
     """Execute ``reposeed check`` and return exit status 0 (clean) or 1 (drift)."""
-    report = inspect_repo(root, only=only, exclude=exclude, include_starter=include_starter)
-    print(format_check_report(report))
+    opts = options or InspectOptions()
+    report = inspect_repo(
+        root,
+        only=opts.only,
+        exclude=opts.exclude,
+        include_starter=opts.include_starter,
+    )
+    if opts.json_output:
+        print(format_json_report(report, command="check"))
+    else:
+        print(format_check_report(report))
     return 1 if report.has_drift else 0
 
 
-def run_diff(
-    root: Path,
-    *,
-    only: Sequence[str] = (),
-    exclude: Sequence[str] = (),
-    include_starter: bool = False,
-) -> int:
-    """Execute ``reposeed diff`` and return exit status 0."""
-    report = inspect_repo(root, only=only, exclude=exclude, include_starter=include_starter)
-    output = format_diff_report(report)
-    if output:
-        print(output)
-    return 0
+def run_diff(root: Path, options: InspectOptions | None = None) -> int:
+    """Execute ``reposeed diff`` and return exit status 0 (or 1 on drift with ``exit_code``)."""
+    opts = options or InspectOptions()
+    report = inspect_repo(
+        root,
+        only=opts.only,
+        exclude=opts.exclude,
+        include_starter=opts.include_starter,
+    )
+    if opts.json_output:
+        print(format_json_report(report, command="diff"))
+    else:
+        output = format_diff_report(report)
+        if output:
+            print(output)
+    return 1 if (opts.exit_code and report.has_drift) else 0
