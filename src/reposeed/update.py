@@ -3,7 +3,7 @@
 import re
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -975,34 +975,115 @@ def _dependency_reminder(plan: UpdatePlan) -> str | None:
     return "Note: Dependency pins changed. Update your local tooling if needed."
 
 
-def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
+def format_action_summary(action: FileAction, *, dry_run: bool) -> str:
+    """Format one ``FileAction`` as ``<label>  <path>[: <reason>]``."""
+    label = _action_label(action, dry_run=dry_run)
+    if action.reason:
+        return f"{label}  {action.path}: {action.reason}"
+    return f"{label}  {action.path}"
+
+
+def format_update_diff(plan: UpdatePlan) -> str:
+    """Format unified diffs and deletion/conflict notices for planned changes in ``plan``."""
+    mutable_actions = [action for action in plan.actions if action.kind != "keep"]
+    mutable_paths = {action.path for action in mutable_actions}
+    changed_drifts = tuple(
+        drift for drift in plan.report.file_drifts if drift.path in mutable_paths
+    )
+    drift_paths = {drift.path for drift in changed_drifts}
+
+    sections: list[str] = []
+    diff_report = reposeed.check.format_diff_report(
+        replace(plan.report, file_drifts=changed_drifts)
+    )
+    if diff_report:
+        sections.append(diff_report)
+
+    for action in mutable_actions:
+        if action.path in drift_paths:
+            continue
+        if action.kind == "delete":
+            sections.append(f"# {action.path} (delete): file will be deleted")
+        elif action.reason:
+            sections.append(f"# {action.path} ({action.kind}): {action.reason}")
+
+    return "\n\n".join(sections)
+
+
+def format_action_diff(plan: UpdatePlan, action: FileAction) -> str:
+    """Format the unified diff or status notice for a single ``FileAction``."""
+    for drift in plan.report.file_drifts:
+        if drift.path == action.path:
+            diff_text = reposeed.check.format_diff_report(
+                replace(plan.report, pin_deltas=(), file_drifts=(drift,))
+            )
+            if diff_text:
+                return diff_text
+            break
+    if action.kind == "delete":
+        return f"# {action.path} (delete): file will be deleted"
+    if action.reason:
+        return f"# {action.path} ({action.kind}): {action.reason}"
+    return f"# {action.path}: no diff available"
+
+
+def select_update_actions(plan: UpdatePlan, accepted_paths: Collection[str]) -> UpdatePlan:
+    """Rebuild ``plan`` keeping only ``keep`` actions and ``accepted_paths``.
+
+    When at least one mutable action is skipped, marks the plan partial, disables
+    metadata refresh, and clears ``uv_syncs`` to match RepoSeed's partial-update rules.
+    """
+    accepted = set(accepted_paths)
+    mutable_actions = [action for action in plan.actions if action.kind != "keep"]
+    if all(action.path in accepted for action in mutable_actions):
+        return plan
+
+    kept_actions = tuple(
+        action for action in plan.actions if action.kind == "keep" or action.path in accepted
+    )
+    partial_flags = (
+        plan.partial_flags
+        if "interactive selection" in plan.partial_flags
+        else (*plan.partial_flags, "interactive selection")
+    )
+    return replace(
+        plan,
+        actions=kept_actions,
+        partial=True,
+        refresh_metadata=False,
+        uv_syncs=(),
+        skipped_uv_pins=(),
+        partial_flags=partial_flags,
+    )
+
+
+def format_update_plan(plan: UpdatePlan, *, dry_run: bool, preview: bool = False) -> str:
     """Format a human-readable summary of planned or applied updates."""
     if not (plan.actions or plan.uv_syncs or plan.refresh_metadata or plan.skipped_uv_pins):
         lines = ["Already up to date."]
         lines.extend(format_excluded_lines(plan.report.excluded_files))
         return "\n".join(lines)
 
+    planned = dry_run or preview
     lines: list[str] = []
     if dry_run:
         lines.append("Dry run: no files will be modified.")
+    elif preview:
+        lines.append("Planned template updates:")
     else:
         lines.append("Applying template updates:")
 
     if plan.actions:
         lines.append("")
-        lines.append("Planned file changes:" if dry_run else "Files:")
+        lines.append("Planned file changes:" if planned else "Files:")
         for action in plan.actions:
-            label = _action_label(action, dry_run=dry_run)
-            if action.reason:
-                lines.append(f"  {label}  {action.path}: {action.reason}")
-            else:
-                lines.append(f"  {label}  {action.path}")
+            lines.append(f"  {format_action_summary(action, dry_run=planned)}")
 
-    lines.extend(_format_uv_sync_lines(plan, dry_run=dry_run))
-    lines.extend(_format_metadata_lines(plan, dry_run=dry_run))
+    lines.extend(_format_uv_sync_lines(plan, dry_run=planned))
+    lines.extend(_format_metadata_lines(plan, dry_run=planned))
     lines.extend(format_excluded_lines(plan.report.excluded_files))
 
-    if plan.conflicts:
+    if plan.conflicts and not preview:
         count = len(plan.conflicts)
         noun = "conflict" if count == 1 else "conflicts"
         lines.append("")
@@ -1010,7 +1091,7 @@ def format_update_plan(plan: UpdatePlan, *, dry_run: bool) -> str:
             f"Finished with {count} unresolved {noun}. Resolve them manually and re-run "
             "reposeed update."
         )
-    elif not dry_run:
+    elif not planned:
         reminder = _dependency_reminder(plan)
         if reminder is not None:
             lines.append("")
@@ -1042,13 +1123,24 @@ def _handle_update_failure(
     )
 
 
-def run_update(root: Path, options: UpdateOptions | None = None) -> int:
-    """Execute ``reposeed update`` and return exit status 0 (ok) or 1 (conflicts)."""
+def run_update(
+    root: Path,
+    options: UpdateOptions | None = None,
+    *,
+    review_plan: Callable[[UpdatePlan], UpdatePlan | None] | None = None,
+) -> int:
+    """Execute ``reposeed update`` and return 0 (ok), 1 (conflicts), or 130 (aborted)."""
     opts = options or UpdateOptions()
     plan = plan_update(root, opts)
     if not opts.dry_run and not opts.allow_dirty:
         ensure_clean_git_tree(root)
     if not opts.dry_run and plan.has_changes:
+        if review_plan is not None:
+            reviewed = review_plan(plan)
+            if reviewed is None or not reviewed.has_changes:
+                print("Aborted.")
+                return 130
+            plan = reviewed
         tracker = RollbackTracker(root, watch_scopes=(), temp_backups=True)
         tracker.start()
         try:

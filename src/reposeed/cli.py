@@ -17,7 +17,12 @@ from reposeed.config import (
     resolve_defaults,
 )
 from reposeed.profiles import PROFILES
-from reposeed.prompt import prompt_link_options, prompt_options, prompt_reconfigure
+from reposeed.prompt import (
+    prompt_link_options,
+    prompt_options,
+    prompt_reconfigure,
+    prompt_update_review,
+)
 from reposeed.render import TemplateError
 from reposeed.tools import CommandError, SetupError, SubprocessRunner
 from reposeed.versions import VersionsError
@@ -688,6 +693,17 @@ def _add_update_common_args(parser: argparse.ArgumentParser, *, action_label: st
         action="store_true",
         help="Interactively reconfigure mutable project options before updating.",
     )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Apply planned updates without interactive confirmation.",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive confirmation prompts.",
+    )
 
 
 def _update_parser() -> argparse.ArgumentParser:
@@ -771,6 +787,7 @@ def _execute_update_namespace(
     allow_dirty = bool(namespace.allow_dirty)
     sync_deps = not bool(namespace.no_sync_deps)
     reconfigure = bool(namespace.reconfigure)
+    no_prompt = bool(namespace.yes or namespace.no_input or dry_run)
 
     from reposeed.check import FilterError
     from reposeed.metadata import MetadataError
@@ -792,9 +809,7 @@ def _execute_update_namespace(
 
     try:
         target_options = _resolve_update_target_options(target, namespace, reconfigure=reconfigure)
-        if reconfigure and target_options is None:
-            print("Aborted.")
-            return 130
+        review_plan = prompt_update_review if (not no_prompt and _is_interactive()) else None
         return run_update(
             target,
             UpdateOptions(
@@ -808,6 +823,7 @@ def _execute_update_namespace(
                 sync_deps=sync_deps,
                 target_options=target_options,
             ),
+            review_plan=review_plan,
         )
     except (MetadataError, FilterError) as error:
         return _fail(2, error)

@@ -11,6 +11,7 @@ from reposeed.tools import SetupError
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
+    from reposeed.update import FileAction, UpdatePlan
 
 _PYTHON_VERSION_RE = PYTHON_VERSION_RE
 
@@ -266,11 +267,8 @@ def prompt_reconfigure(
     current: "Options",
     type_modes: Sequence[str],
     version_formats: Sequence[str] = ("0.0.0", "0.0"),
-) -> "Options | None":
-    """Prompt for mutable post-scaffold options starting from saved values.
-
-    Returns the confirmed ``Options``, or ``None`` if the user declines confirmation.
-    """
+) -> "Options":
+    """Prompt for mutable post-scaffold options starting from saved values."""
     profile_spec = PROFILES[current.profile]
     python = _prompt_python(current.python)
     type_mode = _prompt_choice("Pyright type mode", type_modes, current.type_mode)
@@ -296,10 +294,85 @@ def prompt_reconfigure(
     )
 
     _print_reconfigure_summary(chosen, profile_spec)
-
-    if not _prompt_bool("\nProceed with update?", default=True):
-        return None
     return chosen
+
+
+def _prompt_one_action(
+    plan: "UpdatePlan",
+    action: "FileAction",
+    *,
+    index: int,
+    total: int,
+) -> str:
+    from reposeed.update import format_action_diff, format_action_summary
+
+    summary = format_action_summary(action, dry_run=True)
+    print(f"\n[{index}/{total}] {summary}")
+    while True:
+        try:
+            raw = input("Apply this change? [y/n/d/a/q]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return "quit"
+        if raw in ("y", "yes"):
+            return "yes"
+        if raw in ("n", "no"):
+            return "no"
+        if raw in ("d", "diff"):
+            print(f"\n{format_action_diff(plan, action)}")
+            continue
+        if raw in ("a", "all"):
+            return "all"
+        if raw in ("q", "quit"):
+            return "quit"
+        print("Please answer 'y' (yes), 'n' (no), 'd' (diff), 'a' (all), or 'q' (quit).")
+
+
+def _prompt_select_actions(
+    plan: "UpdatePlan",
+    mutable_actions: Sequence["FileAction"],
+) -> list[str] | None:
+    accepted: list[str] = []
+    total = len(mutable_actions)
+    for index, action in enumerate(mutable_actions, start=1):
+        choice = _prompt_one_action(plan, action, index=index, total=total)
+        if choice == "yes":
+            accepted.append(action.path)
+        elif choice == "all":
+            accepted.extend(item.path for item in mutable_actions[index - 1 :])
+            return accepted
+        elif choice == "quit":
+            return None
+    return accepted
+
+
+def prompt_update_review(plan: "UpdatePlan") -> "UpdatePlan | None":
+    """Display planned update summary and prompt to apply, abort, inspect diffs, or select files."""
+    from reposeed.update import format_update_diff, format_update_plan, select_update_actions
+
+    print(format_update_plan(plan, dry_run=False, preview=True))
+    while True:
+        try:
+            raw = input("\nApply update? [y/n/d/s]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        if raw in ("y", "yes"):
+            return plan
+        if raw in ("n", "no"):
+            return None
+        if raw in ("d", "diff"):
+            diff_text = format_update_diff(plan)
+            print(f"\n{diff_text}" if diff_text else "\nNo file diffs to display.")
+            continue
+        if raw in ("s", "select"):
+            mutable_actions = [action for action in plan.actions if action.kind != "keep"]
+            if not mutable_actions:
+                print("No file changes to select.")
+                continue
+            accepted = _prompt_select_actions(plan, mutable_actions)
+            if accepted is None:
+                return None
+            return select_update_actions(plan, accepted)
+        print("Please answer 'y' (yes), 'n' (no), 'd' (diff), or 's' (select).")
 
 
 def _prompt_link_action() -> str:
