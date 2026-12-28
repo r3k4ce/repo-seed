@@ -7,6 +7,7 @@ See the README for the current project description and usage.
 
 ### Added
 
+- **CI exit code and versioned JSON output for `reposeed check` and `reposeed diff`**: added `-e` / `--exit-code` to `reposeed diff` (exiting `1` on drift and `0` when clean while keeping default `reposeed diff` exiting `0`) and `--json` (`schema_version: 1`) to both `reposeed check` and `reposeed diff` with `pin_deltas`, `file_drifts` (including `change_kind` and, for `diff`, `diff`), and `excluded_files`.
 - **Persistent exclude patterns**: Optional `exclude` list in `.reposeed.json` (omitted when empty) plus repeatable `--exclude PATTERN` flags on `reposeed`, `reposeed check`, `reposeed diff`, and `reposeed update`, and `--save-exclude` on `reposeed update` to persist CLI exclusions while refreshing metadata pins and version.
 - **Ownership tiers (`managed` vs `starter`)**: `FileSpec.ownership` marks starter source files, starter tests, `README.md`, `CHANGELOG.md`, `AGENTS.md`, `frontend/package.json`, `frontend/index.html`, and `frontend/src/api/schema.d.ts` as `starter` across all four profiles (`base`, `desktop`, `web`, `game`). Default `reposeed check`, `reposeed diff`, and `reposeed update` skip `starter` files unless explicitly opted in with `--only` + `--force`.
 - **Schema v2 `.reposeed.json` per-file baselines**: stores normalized LF SHA-256 hashes and zlib-compressed base64 baseline snapshots for all active managed write-mode files, while maintaining backward compatibility with `schema_version = 1` repositories.
