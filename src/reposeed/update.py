@@ -35,6 +35,7 @@ from reposeed.profiles import (
     uses_playwright,
 )
 from reposeed.render import append_file, normalize_lf, read_template, render, write_file
+from reposeed.rollback import RollbackTracker
 
 if TYPE_CHECKING:
     from reposeed.cli import Options
@@ -42,10 +43,31 @@ if TYPE_CHECKING:
 ActionKind = Literal["create", "overwrite", "merge", "keep", "replace_block", "delete", "conflict"]
 ConflictMode = Literal["inline", "rej", "skip"]
 CONFLICT_MODES: tuple[ConflictMode, ...] = ("inline", "rej", "skip")
+UpdateCleanupStatus = Literal["cleaned", "failed"]
 
 
 class UpdateError(Exception):
     """A user-facing error that prevents ``reposeed update`` from proceeding."""
+
+
+class UpdateRollbackError(Exception):
+    """A failure that happened after ``reposeed update`` began mutating the repository."""
+
+    def __init__(
+        self,
+        cause: BaseException,
+        target: Path,
+        *,
+        cleanup_status: UpdateCleanupStatus,
+        cleanup_error: OSError | None = None,
+        backup_dir: Path | None = None,
+    ) -> None:
+        self.cause = cause
+        self.target = target
+        self.cleanup_status = cleanup_status
+        self.cleanup_error = cleanup_error
+        self.backup_dir = backup_dir
+        super().__init__(str(cause))
 
 
 @dataclass(frozen=True)
@@ -744,9 +766,43 @@ def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
     )
 
 
-def apply_update(root: Path, plan: UpdatePlan) -> None:
-    """Apply planned file actions, ``uv add`` pin syncs, and metadata refresh to ``root``."""
-    root_real = root.resolve(strict=True)
+def _prepare_action_rollback(root: Path, action: FileAction, tracker: RollbackTracker) -> None:
+    if action.kind == "keep":
+        return
+    if action.kind == "conflict":
+        if action.conflict_mode == "inline" and action.content:
+            target = root / action.path
+            tracker.backup(target)
+            tracker.register_path(target)
+        elif action.conflict_mode == "rej" and action.reject_content:
+            rej_target = root / f"{action.path}.rej"
+            tracker.backup(rej_target)
+            tracker.register_path(rej_target)
+        return
+    target = root / action.path
+    tracker.backup(target)
+    if action.kind != "delete":
+        tracker.register_path(target)
+
+
+def _prepare_update_transaction(root: Path, plan: UpdatePlan, tracker: RollbackTracker) -> None:
+    """Snapshot all pre-existing targets and register newly created paths before mutation."""
+    for action in plan.actions:
+        _prepare_action_rollback(root, action, tracker)
+    for sync in plan.uv_syncs:
+        sync_cwd = root if sync.cwd_rel == "." else root / sync.cwd_rel
+        for filename in ("pyproject.toml", "uv.lock"):
+            dep_file = sync_cwd / filename
+            tracker.backup(dep_file)
+            tracker.register_path(dep_file)
+    if plan.refresh_metadata:
+        meta_path = root / METADATA_FILE
+        tracker.backup(meta_path)
+        tracker.register_path(meta_path)
+    tracker.sync()
+
+
+def _apply_file_actions(root: Path, root_real: Path, plan: UpdatePlan) -> None:
     for action in plan.actions:
         if action.kind == "keep":
             continue
@@ -765,23 +821,51 @@ def apply_update(root: Path, plan: UpdatePlan) -> None:
         else:
             write_file(target, action.content, root=root)
 
-    for sync in plan.uv_syncs:
-        sync_cwd = root if sync.cwd_rel == "." else root / sync.cwd_rel
-        _run_uv_command(sync.command, sync_cwd)
 
-    if plan.refresh_metadata:
-        metadata = plan.report.metadata
-        profile = PROFILES[metadata.profile]
-        versions_to_record = plan.target_versions or reposeed.check.bundled_versions()
-        current_versions = reposeed.check.bundled_versions()
-        current_context = build_context(profile, plan.target_options, current_versions)
-        write_metadata(
-            root,
-            profile,
-            replace(plan.target_options, exclude=plan.persisted_exclude),
-            versions_to_record,
-            context=current_context,
-        )
+def _apply_metadata_refresh(root: Path, plan: UpdatePlan) -> None:
+    if not plan.refresh_metadata:
+        return
+    metadata = plan.report.metadata
+    profile = PROFILES[metadata.profile]
+    versions_to_record = plan.target_versions or reposeed.check.bundled_versions()
+    current_versions = reposeed.check.bundled_versions()
+    current_context = build_context(profile, plan.target_options, current_versions)
+    write_metadata(
+        root,
+        profile,
+        replace(plan.target_options, exclude=plan.persisted_exclude),
+        versions_to_record,
+        context=current_context,
+    )
+
+
+def apply_update(
+    root: Path,
+    plan: UpdatePlan,
+    *,
+    tracker: RollbackTracker | None = None,
+) -> None:
+    """Apply planned file actions, ``uv add`` pin syncs, and metadata refresh to ``root``."""
+    root_real = root.resolve(strict=True)
+    owns_tracker = tracker is None
+    active_tracker = (
+        RollbackTracker(root, watch_scopes=(), temp_backups=True) if tracker is None else tracker
+    )
+    if owns_tracker:
+        active_tracker.start()
+    try:
+        _prepare_update_transaction(root, plan, active_tracker)
+        _apply_file_actions(root, root_real, plan)
+        for sync in plan.uv_syncs:
+            sync_cwd = root if sync.cwd_rel == "." else root / sync.cwd_rel
+            _run_uv_command(sync.command, sync_cwd)
+        _apply_metadata_refresh(root, plan)
+    except (UpdateError, OSError, KeyboardInterrupt):
+        if owns_tracker:
+            active_tracker.rollback()
+        raise
+    if owns_tracker:
+        active_tracker.commit()
 
 
 def _action_label(action: FileAction, *, dry_run: bool) -> str:
@@ -1016,6 +1100,29 @@ def format_update_plan(plan: UpdatePlan, *, dry_run: bool, preview: bool = False
     return "\n".join(lines)
 
 
+def _handle_update_failure(
+    error: BaseException,
+    root: Path,
+    tracker: RollbackTracker,
+) -> UpdateRollbackError:
+    cleanup_error: OSError | None = None
+    if tracker.rollback():
+        cleanup_status: UpdateCleanupStatus = "cleaned"
+        backup_dir: Path | None = None
+    else:
+        cleanup_status = "failed"
+        detail = "; ".join(tracker.rollback_errors) or "could not restore all files"
+        cleanup_error = OSError(detail)
+        backup_dir = tracker.backup_dir
+    return UpdateRollbackError(
+        error,
+        root,
+        cleanup_status=cleanup_status,
+        cleanup_error=cleanup_error,
+        backup_dir=backup_dir,
+    )
+
+
 def run_update(
     root: Path,
     options: UpdateOptions | None = None,
@@ -1034,6 +1141,12 @@ def run_update(
                 print("Aborted.")
                 return 130
             plan = reviewed
-        apply_update(root, plan)
+        tracker = RollbackTracker(root, watch_scopes=(), temp_backups=True)
+        tracker.start()
+        try:
+            apply_update(root, plan, tracker=tracker)
+        except (UpdateError, OSError, KeyboardInterrupt) as error:
+            raise _handle_update_failure(error, root, tracker) from error
+        tracker.commit()
     print(format_update_plan(plan, dry_run=opts.dry_run))
     return 1 if plan.conflicts else 0

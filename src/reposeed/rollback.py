@@ -3,15 +3,18 @@
 import contextlib
 import json
 import os
+import shutil
 import stat
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from reposeed._paths import resolve_safe_relative
+from reposeed._paths import open_nofollow, read_bytes_nofollow, resolve_safe_relative
 from reposeed.render import write_file
 
 MARKER_NAME = ".reposeed-incomplete"
+_COPY_BUFFER_BYTES = 64 * 1024
 
 
 def _snapshot_paths(root: Path) -> set[str]:
@@ -171,6 +174,18 @@ def _depth_desc_order(paths: Sequence[str]) -> list[str]:
     return [rel for _, rel in indexed]
 
 
+def _copy_file_nofollow(source: Path, dest: Path) -> None:
+    """Copy ``source`` to ``dest`` in chunks without following a leaf symlink on ``source``."""
+    fd = open_nofollow(source, os.O_RDONLY)
+    try:
+        src_stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with src_stream, dest.open("wb") as dst_stream:
+        shutil.copyfileobj(src_stream, dst_stream, _COPY_BUFFER_BYTES)
+
+
 def _restore_backup(target: Path, content: bytes) -> bool:
     """Write backed-up ``content`` to ``target`` unless ``target`` is a symlink."""
     try:
@@ -179,10 +194,41 @@ def _restore_backup(target: Path, content: bytes) -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             _make_writable(target)
-        target.write_bytes(content)
+        fd = open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(content)
     except OSError:
         return False
     return True
+
+
+def _restore_backup_file(target: Path, snapshot: Path) -> str | None:
+    """Restore ``target`` from ``snapshot`` without following a leaf symlink.
+
+    Returns ``None`` on success, or a short error description on failure.
+    """
+    try:
+        if target.is_symlink():
+            return "target is a symlink"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            _make_writable(target)
+        fd = open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        try:
+            dst_stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with snapshot.open("rb") as src_stream, dst_stream:
+            shutil.copyfileobj(src_stream, dst_stream, _COPY_BUFFER_BYTES)
+    except OSError as exc:
+        return str(exc)
+    return None
 
 
 def cleanup_incomplete(root: Path, fresh_paths: Sequence[str]) -> None:
@@ -203,13 +249,23 @@ def cleanup_incomplete(root: Path, fresh_paths: Sequence[str]) -> None:
 class RollbackTracker:
     """Tracks newly created paths and pre-existing file backups for in-place rollback."""
 
-    def __init__(self, root: Path, *, watch_scopes: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        watch_scopes: Sequence[str] | None = None,
+        temp_backups: bool = False,
+    ) -> None:
         self.root = root
         self._root_str = os.fspath(root)
         self.marker = root / MARKER_NAME
         self._watch_scopes: tuple[str, ...] | None = (
             None if watch_scopes is None else _normalize_watch_scopes(watch_scopes)
         )
+        self._use_temp_backups = temp_backups
+        self._backup_dir: Path | None = None
+        self._backup_files: dict[str, Path] = {}
+        self._rollback_errors: list[str] = []
         self._full_preexisting: set[str] | None = None
         self._scope_baselines: dict[str, set[str] | None] = {}
         self._preexisting_cache: dict[str, bool] = {}
@@ -217,6 +273,16 @@ class RollbackTracker:
         self._created_set: set[str] = set()
         self._dirty = False
         self._backups: dict[str, bytes] = {}
+
+    @property
+    def backup_dir(self) -> Path | None:
+        """Return the active temporary backup directory, or ``None`` if none exists."""
+        return self._backup_dir
+
+    @property
+    def rollback_errors(self) -> tuple[str, ...]:
+        """Return descriptions of any cleanup steps that failed during the last rollback."""
+        return tuple(self._rollback_errors)
 
     def _rel_posix(self, path: Path) -> str | None:
         try:
@@ -305,16 +371,35 @@ class RollbackTracker:
             return False
         return self._is_rel_preexisting(rel)
 
+    def _ensure_backup_dir(self) -> Path:
+        if self._backup_dir is None:
+            self._backup_dir = Path(tempfile.mkdtemp(prefix="reposeed-backup-"))
+        return self._backup_dir
+
+    def _cleanup_backup_dir(self) -> None:
+        if self._backup_dir is None:
+            return
+        _remove_tree(self._backup_dir)
+        self._backup_dir = None
+        self._backup_files.clear()
+
     def backup(self, path: Path) -> None:
-        """Back up ``path`` if it existed before scaffolding and has not been backed up yet."""
+        """Back up ``path`` if it existed before mutation and has not been backed up yet."""
         rel = self._rel_posix(path)
-        if rel is None or rel in self._backups:
+        if rel is None or rel in self._backups or rel in self._backup_files:
             return
-        if not self._is_rel_preexisting(rel):
+        safe = _safe_relative(self.root, rel)
+        if safe is None or not self._is_rel_preexisting(rel):
             return
-        mode = _lstat_mode(os.fspath(path))
-        if mode is not None and stat.S_ISREG(mode):
-            self._backups[rel] = path.read_bytes()
+        mode = _lstat_mode(os.fspath(safe))
+        if mode is None or not stat.S_ISREG(mode):
+            return
+        if self._use_temp_backups:
+            snapshot = self._ensure_backup_dir() / f"{len(self._backup_files):06d}.bak"
+            _copy_file_nofollow(safe, snapshot)
+            self._backup_files[rel] = snapshot
+            return
+        self._backups[rel] = read_bytes_nofollow(safe)
 
     def _highest_new_ancestor(self, rel: str) -> str | None:
         parts = rel.split("/")
@@ -429,13 +514,55 @@ class RollbackTracker:
         """Restore all backed-up pre-existing files to their original contents."""
         for rel, content in self._backups.items():
             target = _safe_relative(self.root, rel)
-            if target is None:
-                continue
-            _restore_backup(target, content)
+            if target is not None:
+                _restore_backup(target, content)
+        for rel, snapshot in self._backup_files.items():
+            target = _safe_relative(self.root, rel)
+            if target is not None:
+                _restore_backup_file(target, snapshot)
 
     def commit(self) -> None:
-        """Remove the in-progress marker after scaffolding succeeds."""
+        """Remove the in-progress marker and temporary backup directory after success."""
         _remove_entry(self.marker)
+        self._cleanup_backup_dir()
+
+    def _remove_created_entries(self) -> tuple[list[str], bool]:
+        remaining: list[str] = []
+        failed = False
+        for rel in _depth_desc_order(self._created):
+            target = _safe_relative(self.root, rel)
+            if target is None:
+                continue
+            try:
+                _remove_tree(target)
+            except OSError as exc:
+                failed = True
+                remaining.append(rel)
+                self._rollback_errors.append(f"remove {rel}: {exc}")
+        return remaining, failed
+
+    def _restore_all_backups(self) -> bool:
+        failed = False
+        for rel, content in self._backups.items():
+            target = _safe_relative(self.root, rel)
+            if target is None:
+                failed = True
+                self._rollback_errors.append(f"restore {rel}: unsafe or symlinked path")
+                continue
+            if not _restore_backup(target, content):
+                failed = True
+                self._rollback_errors.append(f"restore {rel}: could not write original bytes")
+        for rel, snapshot in self._backup_files.items():
+            target = _safe_relative(self.root, rel)
+            if target is None:
+                failed = True
+                self._rollback_errors.append(f"restore {rel}: unsafe or symlinked path")
+                continue
+            error = _restore_backup_file(target, snapshot)
+            if error is not None:
+                failed = True
+                self._rollback_errors.append(f"restore {rel}: {error}")
+        return failed
 
     def rollback(self) -> bool:
         """Delete newly created entries in reverse order and restore backed-up files.
@@ -443,34 +570,20 @@ class RollbackTracker:
         Returns ``True`` when cleanup succeeded completely and the marker was removed,
         or ``False`` if any cleanup error occurred (leaving the marker on disk).
         """
+        self._rollback_errors.clear()
         self._discover_created()
-        remaining: list[str] = []
-        failed = False
+        remaining, remove_failed = self._remove_created_entries()
+        restore_failed = self._restore_all_backups()
 
-        for rel in _depth_desc_order(self._created):
-            target = _safe_relative(self.root, rel)
-            if target is None:
-                continue
-            try:
-                _remove_tree(target)
-            except OSError:
-                failed = True
-                remaining.append(rel)
-
-        for rel, content in self._backups.items():
-            target = _safe_relative(self.root, rel)
-            if target is None:
-                continue
-            if not _restore_backup(target, content):
-                failed = True
-
-        if failed:
+        if remove_failed or restore_failed:
             with contextlib.suppress(OSError):
                 self._write_marker(list(reversed(remaining)))
             return False
 
         try:
+            self._cleanup_backup_dir()
             _remove_entry(self.marker)
-        except OSError:
+        except OSError as exc:
+            self._rollback_errors.append(f"cleanup rollback artifacts: {exc}")
             return False
         return True
