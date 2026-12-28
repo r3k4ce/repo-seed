@@ -1,7 +1,9 @@
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -1669,3 +1671,282 @@ def test_update_reconfigure_uses_single_final_confirmation_prompt(
     assert prompts_seen[-1].strip() == "Apply update? [y/n/d/s]:"
     assert not any("Proceed with update?" in p for p in prompts_seen)
     assert load_metadata(project).options.python == "3.13"
+
+
+def test_help_documents_recopy_and_force_behavior(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as root_info:
+        main(["--help"])
+    assert root_info.value.code == 0
+    root_out = capsys.readouterr().out
+    assert "reposeed recopy [PATH]" in root_out
+
+    with pytest.raises(SystemExit) as update_info:
+        main(["update", "--help"])
+    assert update_info.value.code == 0
+    update_out = capsys.readouterr().out
+    assert "append-mode" in update_out
+    assert "deactivated" in update_out
+
+    with pytest.raises(SystemExit) as recopy_info:
+        main(["recopy", "--help"])
+    assert recopy_info.value.code == 0
+    recopy_out = capsys.readouterr().out
+    assert "reposeed recopy" in recopy_out
+    assert "--dry-run" in recopy_out
+    assert "--only" in recopy_out
+    assert "--exclude" in recopy_out
+    assert "--save-exclude" in recopy_out
+    assert "--allow-dirty" in recopy_out
+    assert "--no-sync-deps" in recopy_out
+    assert "--no-github-actions" in recopy_out
+    assert "--no-playwright" in recopy_out
+    assert "--reconfigure" in recopy_out
+    assert "--force" not in recopy_out
+    assert "--conflict" not in recopy_out
+
+
+@pytest.mark.parametrize(
+    ("profile", "pyproject_rel"),
+    [
+        ("base", "pyproject.toml"),
+        ("web", "backend/pyproject.toml"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["update_force", "recopy"])
+def test_force_and_recopy_reconcile_edited_pyproject_toml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+    pyproject_rel: str,
+    mode: str,
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile))
+    pyproject = project / pyproject_rel
+    original = pyproject.read_text(encoding="utf-8")
+    edited = (
+        original.replace("line-length = 100", "line-length = 88", 1)
+        + "\n[tool.custom]\nflag = true\n"
+    )
+    pyproject.write_text(edited, encoding="utf-8")
+    _init_git_repo(project)
+
+    updated_versions = dict(bundled_versions())
+    old_ruff = updated_versions["PY_RUFF"]
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    capsys.readouterr()
+
+    # Default update without --force still conflicts, skips uv sync, and keeps metadata stale.
+    assert main(["update", str(project)]) == 1
+    assert f"conflict (skipped)  {pyproject_rel}" in capsys.readouterr().out
+    assert uv_calls == []
+    assert load_metadata(project).versions["PY_RUFF"] == old_ruff
+
+    # Forced update or recopy reconciles pyproject.toml cleanly and refreshes uv/metadata.
+    cmd = (
+        ["update", str(project), "--force"] if mode == "update_force" else ["recopy", str(project)]
+    )
+    assert main(cmd) == 0
+    out = capsys.readouterr().out
+    assert f"updated (append block)  {pyproject_rel}" in out
+    assert f"refreshed  {METADATA_FILE}" in out
+
+    reconciled = pyproject.read_text(encoding="utf-8")
+    assert "[project]" in reconciled
+    assert "[build-system]" in reconciled
+    assert "[tool.custom]\nflag = true" in reconciled
+    assert "line-length = 100" in reconciled
+    assert "line-length = 88" not in reconciled
+
+    # Ensure no duplicate [tool.*] table headers and valid TOML.
+    tool_headers = re.findall(r"(?m)^\s*(\[tool\.[^\]]+\])\s*$", reconciled)
+    assert len(tool_headers) == len(set(tool_headers))
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        parsed = tomllib.loads(reconciled)
+        assert parsed["tool"]["ruff"]["line-length"] == 100
+        assert parsed["tool"]["custom"]["flag"] is True
+        assert "build-system" in parsed
+
+    expected_cwd = project / "backend" if PROFILES[profile].layout == "split" else project
+    assert uv_calls == [(("uv", "add", "--dev", "ruff==9.9.9"), expected_cwd)]
+    assert load_metadata(project).versions["PY_RUFF"] == "9.9.9"
+    assert main(["check", str(project)]) == 0
+    assert capsys.readouterr().out == "No drift detected.\n"
+
+
+@pytest.mark.parametrize("mode", ["update_force", "recopy"])
+def test_force_and_recopy_reconcile_edited_gitignore(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    # 1. Interior edit with boundary lines intact replaces the matched span in place.
+    project = _scaffold(tmp_path / "span")
+    gitignore = project / ".gitignore"
+    original = gitignore.read_text(encoding="utf-8")
+    edited = (
+        "before-local.log\n" + original.replace("*.pyo", "# edited-inside", 1) + "after-local.log\n"
+    )
+    gitignore.write_text(edited, encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 1
+    assert "conflict (skipped)  .gitignore" in capsys.readouterr().out
+
+    cmd = (
+        ["update", str(project), "--force"] if mode == "update_force" else ["recopy", str(project)]
+    )
+    assert main(cmd) == 0
+    assert "updated (append block)  .gitignore" in capsys.readouterr().out
+    updated = gitignore.read_text(encoding="utf-8")
+    assert "before-local.log\n" in updated
+    assert "after-local.log\n" in updated
+    assert "*.pyo\n" in updated
+    assert "# edited-inside" not in updated
+    assert updated.count("# Python\n") == 1
+    assert main(["check", str(project)]) == 0
+
+    # 2. Removed boundary line falls back to cleanly appending the expected block.
+    fallback_project = _scaffold(tmp_path / "fallback")
+    fallback_gitignore = fallback_project / ".gitignore"
+    fallback_gitignore.write_text("custom-only.log\n", encoding="utf-8")
+    capsys.readouterr()
+
+    fallback_cmd = (
+        ["update", str(fallback_project), "--force"]
+        if mode == "update_force"
+        else ["recopy", str(fallback_project)]
+    )
+    assert main(fallback_cmd) == 0
+    assert "updated (append block)  .gitignore" in capsys.readouterr().out
+    fallback_text = fallback_gitignore.read_text(encoding="utf-8")
+    assert "custom-only.log\n" in fallback_text
+    assert "# Python\n" in fallback_text
+    assert "Thumbs.db\n" in fallback_text
+    assert main(["check", str(fallback_project)]) == 0
+
+
+@pytest.mark.parametrize("mode", ["update_force", "recopy"])
+def test_force_and_recopy_delete_modified_deactivated_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    project = _scaffold(tmp_path / "base_ci", replace(BASE, no_github_actions=False))
+    ci_path = project / ".github/workflows/ci.yml"
+    ci_path.write_text(ci_path.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    _init_git_repo(project)
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+    uv_calls: list[tuple[tuple[str, ...], Path]] = []
+    monkeypatch.setattr(
+        reposeed.update,
+        "_run_uv_command",
+        lambda cmd, cwd: uv_calls.append((tuple(cmd), cwd)),
+    )
+    capsys.readouterr()
+
+    # Default update without --force conflicts on locally modified deactivated workflow.
+    assert main(["update", str(project), "--no-github-actions"]) == 1
+    assert "conflict (skipped)  .github/workflows/ci.yml" in capsys.readouterr().out
+    assert ci_path.is_file()
+    assert uv_calls == []
+
+    cmd = (
+        ["update", str(project), "--force", "--no-github-actions"]
+        if mode == "update_force"
+        else ["recopy", str(project), "--no-github-actions"]
+    )
+    assert main(cmd) == 0
+    out = capsys.readouterr().out
+    assert "deleted  .github/workflows/ci.yml" in out
+    assert f"refreshed  {METADATA_FILE}" in out
+    assert not ci_path.exists()
+    assert uv_calls == [(("uv", "add", "--dev", "ruff==9.9.9"), project)]
+    meta = load_metadata(project)
+    assert meta.options.no_github_actions is True
+    assert meta.versions["PY_RUFF"] == "9.9.9"
+    assert main(["check", str(project)]) == 0
+
+    # Also verify modified deactivated Playwright spec in game profile.
+    game_project = _scaffold(tmp_path / "game_pw", replace(BASE, profile="game"))
+    spec_path = game_project / "frontend/tests/game-smoke.spec.ts"
+    spec_path.write_text(
+        spec_path.read_text(encoding="utf-8") + "\n// local spec edit\n", encoding="utf-8"
+    )
+    capsys.readouterr()
+
+    game_cmd = (
+        ["update", str(game_project), "--force", "--no-playwright"]
+        if mode == "update_force"
+        else ["recopy", str(game_project), "--no-playwright"]
+    )
+    assert main(game_cmd) == 0
+    assert "deleted  frontend/tests/game-smoke.spec.ts" in capsys.readouterr().out
+    assert not spec_path.exists()
+    assert load_metadata(game_project).options.playwright is False
+    assert main(["check", str(game_project)]) == 0
+
+
+def test_recopy_dirty_git_guard_and_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    _init_git_repo(project)
+    (project / "scripts/check.py").write_text("# uncommitted edit\n", encoding="utf-8")
+    before = tree(project)
+    capsys.readouterr()
+
+    # Dirty git tree must abort without --allow-dirty.
+    assert main(["recopy", str(project)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "uncommitted git changes" in captured.err
+    assert "--allow-dirty" in captured.err
+    assert tree(project) == before
+
+    # Dry-run succeeds on dirty tree without modifying disk.
+    assert main(["recopy", str(project), "--dry-run"]) == 0
+    assert "overwrite  scripts/check.py" in capsys.readouterr().out
+    assert tree(project) == before
+
+    # --allow-dirty allows recopy to proceed.
+    assert main(["recopy", str(project), "--allow-dirty"]) == 0
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# uncommitted edit\n"
+    assert main(["check", str(project)]) == 0
+
+
+def test_recopy_preserves_starter_files_unless_targeted_with_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path)
+    _init_git_repo(project)
+    (project / "scripts/check.py").write_text("# managed local edit\n", encoding="utf-8")
+    (project / "README.md").write_text("# Custom README\n", encoding="utf-8")
+    (project / "src/demo_app/__main__.py").write_text("# Custom main\n", encoding="utf-8")
+    _commit_all(project, "Local edits to managed and starter files")
+    capsys.readouterr()
+
+    assert main(["recopy", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "updated  scripts/check.py" in out
+    assert "README.md" not in out
+    assert (project / "scripts/check.py").read_text(encoding="utf-8") != "# managed local edit\n"
+    assert (project / "README.md").read_text(encoding="utf-8") == "# Custom README\n"
+    assert (project / "src/demo_app/__main__.py").read_text(encoding="utf-8") == "# Custom main\n"
+    _commit_all(project, "Commit recopy result")
+
+    # Explicitly targeting a starter file with --only recopies only that starter file.
+    assert main(["recopy", str(project), "--only", "README.md"]) == 0
+    assert (project / "README.md").read_text(encoding="utf-8") != "# Custom README\n"
+    assert (project / "src/demo_app/__main__.py").read_text(encoding="utf-8") == "# Custom main\n"
