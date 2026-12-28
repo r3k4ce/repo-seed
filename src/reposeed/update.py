@@ -1,5 +1,6 @@
 """Guarded template and metadata updates for scaffolded repositories."""
 
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -346,6 +347,77 @@ def _replace_block(actual: str, old_block: str, new_block: str) -> str | None:
     return "\n".join(updated) + "\n"
 
 
+_TOML_HEADER_RE = re.compile(r"^\s*(\[\[?)\s*([^=\[\],#]+?)\s*(\]\]?)\s*(?:#.*)?$")
+
+
+def _toml_table_name(line: str) -> str | None:
+    match = _TOML_HEADER_RE.match(line)
+    if match is None:
+        return None
+    open_brackets, raw_name, close_brackets = match.groups()
+    if len(open_brackets) != len(close_brackets):
+        return None
+    parts = [part.strip() for part in raw_name.split(".")]
+    if not all(parts):
+        return None
+    return ".".join(parts)
+
+
+def _extract_toml_headers(text: str) -> set[str]:
+    headers: set[str] = set()
+    for line in text.splitlines():
+        name = _toml_table_name(line)
+        if name is not None:
+            headers.add(name)
+    return headers
+
+
+def _reconcile_toml_append(actual: str, previous_block: str, expected: str) -> str:
+    managed_headers = _extract_toml_headers(expected) | _extract_toml_headers(previous_block)
+    kept_lines: list[str] = []
+    skipping = False
+    for line in actual.splitlines():
+        header = _toml_table_name(line)
+        if header is not None:
+            skipping = header in managed_headers
+        if not skipping:
+            kept_lines.append(line)
+    while kept_lines and not kept_lines[-1].strip():
+        kept_lines.pop()
+    expected_block = expected.lstrip("\n").rstrip("\n")
+    if not kept_lines:
+        return expected_block + "\n"
+    return "\n".join(kept_lines) + "\n\n" + expected_block + "\n"
+
+
+def _replace_boundary_span(actual: str, boundary_block: str, new_block: str) -> str | None:
+    block_lines = [line for line in boundary_block.rstrip("\n").split("\n") if line.strip()]
+    if len(block_lines) < 2:
+        return None
+    first_line, last_line = block_lines[0], block_lines[-1]
+    haystack = actual.rstrip("\n").split("\n")
+    starts = [i for i, line in enumerate(haystack) if line == first_line]
+    ends = [i for i, line in enumerate(haystack) if line == last_line]
+    if len(starts) != 1 or len(ends) != 1 or starts[0] > ends[0]:
+        return None
+    replacement = new_block.rstrip("\n").split("\n")
+    updated = [*haystack[: starts[0]], *replacement, *haystack[ends[0] + 1 :]]
+    return "\n".join(updated) + "\n"
+
+
+def _reconcile_text_append(actual: str, previous_block: str, expected: str) -> str:
+    for candidate in (previous_block, expected):
+        if candidate:
+            replaced = _replace_boundary_span(actual, candidate, expected)
+            if replaced is not None:
+                return replaced
+    expected_block = expected.lstrip("\n").rstrip("\n")
+    existing = actual.rstrip("\n")
+    if not existing.strip():
+        return expected_block + "\n"
+    return existing + "\n\n" + expected_block + "\n"
+
+
 def _active_specs_by_path(
     profile: Profile,
     options: "Options",
@@ -362,6 +434,8 @@ def _plan_deactivated_actions(
     root_real: Path,
     deactivated_specs: Mapping[str, FileSpec],
     recorded_context: Mapping[str, str],
+    *,
+    force: bool = False,
 ) -> list[FileAction]:
     actions: list[FileAction] = []
     for rel_path, spec in deactivated_specs.items():
@@ -371,7 +445,7 @@ def _plan_deactivated_actions(
         actual = normalize_lf(raw_bytes.decode("utf-8", errors="replace"))
         rendered = render(read_template(spec.template), recorded_context, source=spec.template)
         expected = normalize_lf(rendered).rstrip("\n") + "\n"
-        if actual == expected:
+        if force or actual == expected:
             actions.append(FileAction(path=rel_path, mode=spec.mode, kind="delete", content=""))
         else:
             actions.append(
@@ -391,6 +465,8 @@ def _plan_append_drift(
     drift: FileDrift,
     spec: FileSpec | None,
     recorded_context: Mapping[str, str],
+    *,
+    force: bool = False,
 ) -> FileAction:
     if drift.status == "missing":
         return FileAction(
@@ -412,14 +488,19 @@ def _plan_append_drift(
     previous_block = normalize_lf(previous_rendered).lstrip("\n").rstrip("\n") + "\n"
     replaced = _replace_block(drift.actual, previous_block, drift.expected)
     if replaced is None:
-        return FileAction(
-            path=drift.path,
-            mode="append",
-            kind="conflict",
-            content="",
-            reason="managed append block was modified locally or could not be matched",
-            conflict_mode="skip",
-        )
+        if not force:
+            return FileAction(
+                path=drift.path,
+                mode="append",
+                kind="conflict",
+                content="",
+                reason="managed append block was modified locally or could not be matched",
+                conflict_mode="skip",
+            )
+        if drift.path.endswith(".toml"):
+            replaced = _reconcile_toml_append(drift.actual, previous_block, drift.expected)
+        else:
+            replaced = _reconcile_text_append(drift.actual, previous_block, drift.expected)
     return FileAction(
         path=drift.path,
         mode="append",
@@ -526,7 +607,7 @@ def _plan_file_action(
 ) -> FileAction:
     spec = specs_by_path.get(drift.path)
     if drift.mode == "append":
-        return _plan_append_drift(drift, spec, recorded_context)
+        return _plan_append_drift(drift, spec, recorded_context, force=force)
     return _plan_write_drift(drift, spec, recorded_context, force=force, conflict=conflict)
 
 
@@ -632,6 +713,7 @@ def plan_update(root: Path, options: UpdateOptions | None = None) -> UpdatePlan:
         root.resolve(strict=True),
         deactivated_specs,
         recorded_context,
+        force=opts.force,
     )
     actions = (*drift_actions, *deactivated_actions)
 
