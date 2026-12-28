@@ -125,6 +125,7 @@ def _parser() -> argparse.ArgumentParser:
             "  reposeed check [PATH]   Check a generated project for template and pin drift.\n"
             "  reposeed diff [PATH]    Show unified diffs and pin deltas for a generated project.\n"
             "  reposeed link [PATH]    Link an existing repository by generating .reposeed.json.\n"
+            "  reposeed recopy [PATH]  Re-apply managed templates from scratch (update --force).\n"
             "  reposeed update [PATH]  Apply template and pin updates to a generated project."
         ),
     )
@@ -548,19 +549,14 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         return 130
 
 
-def _update_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="reposeed update",
-        allow_abbrev=False,
-        description="Apply template and pin updates to a RepoSeed-generated project.",
-    )
+def _add_update_common_args(parser: argparse.ArgumentParser, *, action_label: str) -> None:
     parser.add_argument(
         "path",
         nargs="?",
         default=Path("."),
         type=Path,
         metavar="PATH",
-        help="Project directory to update. Defaults to the current directory.",
+        help=f"Project directory to {action_label}. Defaults to the current directory.",
     )
     parser.add_argument(
         "--dry-run",
@@ -573,7 +569,8 @@ def _update_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="PATTERN",
         help=(
-            "Limit updates to matching managed paths, directory prefixes, or globs (repeatable)."
+            f"Limit {action_label} to matching managed paths, directory prefixes, or globs "
+            "(repeatable)."
         ),
     )
     parser.add_argument(
@@ -582,34 +579,19 @@ def _update_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="PATTERN",
         help=(
-            "Skip matching managed paths, directory prefixes, or globs during update (repeatable)."
+            f"Skip matching managed paths, directory prefixes, or globs during {action_label} "
+            "(repeatable)."
         ),
     )
     parser.add_argument(
         "--save-exclude",
         action="store_true",
-        help="Merge CLI --exclude patterns into .reposeed.json when applying the update.",
+        help=f"Merge CLI --exclude patterns into .reposeed.json when applying the {action_label}.",
     )
     parser.add_argument(
         "--allow-dirty",
         action="store_true",
-        help="Allow updating a git repository with uncommitted changes.",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help=(
-            "Overwrite conflicting write-mode files and allow targeting starter files with --only."
-        ),
-    )
-    parser.add_argument(
-        "--conflict",
-        choices=("inline", "rej", "skip"),
-        default="inline",
-        help=(
-            "How to handle 3-way merge conflicts: inline markers, .rej patch files, or skip "
-            "(default: inline)."
-        ),
+        help=f"Allow running {action_label} on a git repository with uncommitted changes.",
     )
     parser.add_argument(
         "--no-sync-deps",
@@ -669,6 +651,45 @@ def _update_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Interactively reconfigure mutable project options before updating.",
     )
+
+
+def _update_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed update",
+        allow_abbrev=False,
+        description="Apply template and pin updates to a RepoSeed-generated project.",
+    )
+    _add_update_common_args(parser, action_label="update")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Overwrite conflicting write-mode files, reconcile modified append-mode blocks, "
+            "delete modified deactivated files, and allow targeting starter files with --only."
+        ),
+    )
+    parser.add_argument(
+        "--conflict",
+        choices=("inline", "rej", "skip"),
+        default="inline",
+        help=(
+            "How to handle 3-way merge conflicts: inline markers, .rej patch files, or skip "
+            "(default: inline)."
+        ),
+    )
+    return parser
+
+
+def _recopy_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="reposeed recopy",
+        allow_abbrev=False,
+        description=(
+            "Re-apply managed templates from scratch, overwriting managed write-mode files, "
+            "reconciling append-mode blocks, and deleting deactivated files."
+        ),
+    )
+    _add_update_common_args(parser, action_label="recopy")
     return parser
 
 
@@ -699,21 +720,20 @@ def _resolve_update_target_options(
     return target_options
 
 
-def _run_update(args: Sequence[str]) -> int:
-    try:
-        namespace = _update_parser().parse_args(args)
-        target: Path = namespace.path
-        dry_run = bool(namespace.dry_run)
-        only: list[str] = namespace.only
-        exclude: list[str] = namespace.exclude
-        save_exclude = bool(namespace.save_exclude)
-        allow_dirty = bool(namespace.allow_dirty)
-        force = bool(namespace.force)
-        conflict: str = namespace.conflict
-        sync_deps = not bool(namespace.no_sync_deps)
-        reconfigure = bool(namespace.reconfigure)
-    except KeyboardInterrupt:
-        return 130
+def _execute_update_namespace(
+    namespace: argparse.Namespace,
+    *,
+    force: bool,
+    conflict: str = "inline",
+) -> int:
+    target: Path = namespace.path
+    dry_run = bool(namespace.dry_run)
+    only: list[str] = namespace.only
+    exclude: list[str] = namespace.exclude
+    save_exclude = bool(namespace.save_exclude)
+    allow_dirty = bool(namespace.allow_dirty)
+    sync_deps = not bool(namespace.no_sync_deps)
+    reconfigure = bool(namespace.reconfigure)
 
     from reposeed.check import FilterError
     from reposeed.metadata import MetadataError
@@ -752,6 +772,26 @@ def _run_update(args: Sequence[str]) -> int:
         return _fail(1, error)
     except (KeyboardInterrupt, EOFError):
         return 130
+
+
+def _run_update(args: Sequence[str]) -> int:
+    try:
+        namespace = _update_parser().parse_args(args)
+    except KeyboardInterrupt:
+        return 130
+    return _execute_update_namespace(
+        namespace,
+        force=bool(namespace.force),
+        conflict=str(namespace.conflict),
+    )
+
+
+def _run_recopy(args: Sequence[str]) -> int:
+    try:
+        namespace = _recopy_parser().parse_args(args)
+    except KeyboardInterrupt:
+        return 130
+    return _execute_update_namespace(namespace, force=True)
 
 
 def _link_parser() -> argparse.ArgumentParser:
@@ -933,14 +973,26 @@ def _run_interactive_prompt(
     )
 
 
+def _dispatch_subcommand(raw_args: Sequence[str]) -> int | None:
+    if not raw_args:
+        return None
+    cmd, rest = raw_args[0], raw_args[1:]
+    if cmd in ("check", "diff"):
+        return _run_inspect(cmd, rest)
+    handlers = {
+        "link": _run_link,
+        "recopy": _run_recopy,
+        "update": _run_update,
+    }
+    handler = handlers.get(cmd)
+    return None if handler is None else handler(rest)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if raw_args and raw_args[0] in ("check", "diff"):
-        return _run_inspect(raw_args[0], raw_args[1:])
-    if raw_args and raw_args[0] == "link":
-        return _run_link(raw_args[1:])
-    if raw_args and raw_args[0] == "update":
-        return _run_update(raw_args[1:])
+    subcommand_code = _dispatch_subcommand(raw_args)
+    if subcommand_code is not None:
+        return subcommand_code
 
     try:
         # Path.cwd() fails when the working folder was deleted; nothing is written yet.
