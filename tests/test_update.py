@@ -14,12 +14,14 @@ import reposeed.cli
 import reposeed.create
 import reposeed.merge
 import reposeed.metadata
+import reposeed.rollback
 import reposeed.update
 from reposeed.cli import Options, main
 from reposeed.create import create
 from reposeed.metadata import METADATA_FILE, load_metadata
 from reposeed.profiles import PROFILES
 from reposeed.render import UnsafePathError, read_template
+from reposeed.rollback import MARKER_NAME, RollbackTracker
 from reposeed.versions import bundled_versions
 from tests.fakes import FakeRunner, tree
 
@@ -1567,3 +1569,329 @@ def test_recopy_preserves_starter_files_unless_targeted_with_only(
     assert main(["recopy", str(project), "--only", "README.md"]) == 0
     assert (project / "README.md").read_text(encoding="utf-8") != "# Custom README\n"
     assert (project / "src/demo_app/__main__.py").read_text(encoding="utf-8") == "# Custom main\n"
+
+
+def test_update_rollback_on_write_file_oserror_restores_all_and_cleans_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", no_github_actions=False))
+    # Delete .editorconfig so update plans a "create", and drift scripts/check.py for "--force".
+    (project / ".editorconfig").unlink()
+    (project / "scripts/check.py").write_text("# local edit\n", encoding="utf-8")
+    before = tree(project)
+
+    real_write = reposeed.update.write_file
+    write_calls = 0
+
+    def failing_write(path: Path, text: str, *, root: Path | None = None) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 2:
+            raise OSError("simulated disk full")
+        real_write(path, text, root=root)
+
+    monkeypatch.setattr(reposeed.update, "write_file", failing_write)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--force", "--python", "3.13", "--no-github-actions"]) == 1
+    err = capsys.readouterr().err
+    assert "error: simulated disk full" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_rollback_on_write_file_oserror_removes_rej_and_created_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", no_github_actions=False))
+    # Create a 3-way conflict on pyproject.toml (via --conflict rej) and remove .github/workflows/.
+    shutil.rmtree(project / ".github")
+    editorconfig = project / ".editorconfig"
+    editorconfig.write_text("root = false\nindent_size = 2\n", encoding="utf-8")
+    # Alter stored baseline so both_changed triggers a merge conflict on .editorconfig.
+    meta_path = project / METADATA_FILE
+    meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_data["files"][".editorconfig"] = {
+        "sha256": reposeed.metadata.sha256_text("root = true\nindent_size = 8\n"),
+        "content_zlib_b64": reposeed.metadata.encode_baseline(
+            "root = true\nindent_size = 8\n"
+        ).content_zlib_b64,
+    }
+    meta_path.write_text(json.dumps(meta_data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    before = tree(project)
+
+    real_write = reposeed.update.write_file
+    wrote_rej = False
+
+    def fail_after_rej(path: Path, text: str, *, root: Path | None = None) -> None:
+        nonlocal wrote_rej
+        real_write(path, text, root=root)
+        if path.name.endswith(".rej"):
+            wrote_rej = True
+        elif wrote_rej:
+            raise OSError("simulated write failure after rej")
+
+    monkeypatch.setattr(reposeed.update, "write_file", fail_after_rej)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--conflict", "rej", "--python", "3.13"]) == 1
+    assert wrote_rej
+    err = capsys.readouterr().err
+    assert "simulated write failure after rej" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / ".editorconfig.rej").exists()
+    assert not (project / ".github").exists()
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_rollback_on_append_file_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    (project / ".gitignore").unlink()
+    before = tree(project)
+
+    def fail_append(_path: Path, _text: str, *, root: Path | None = None) -> None:
+        raise OSError("simulated append error")
+
+    monkeypatch.setattr(reposeed.update, "append_file", fail_append)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13"]) == 1
+    err = capsys.readouterr().err
+    assert "error: simulated append error" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / ".gitignore").exists()
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_rollback_on_delete_contained_file_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", no_github_actions=False))
+    before = tree(project)
+
+    def fail_delete(_root_real: Path, _rel_path: str | Path) -> bool:
+        raise OSError("simulated unlink error")
+
+    monkeypatch.setattr(reposeed.update, "delete_contained_file", fail_delete)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13", "--no-github-actions"]) == 1
+    err = capsys.readouterr().err
+    assert "error: simulated unlink error" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert (project / ".github/workflows/ci.yml").is_file()
+    assert not (project / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize("profile", ["base", "web"])
+def test_update_rollback_on_uv_command_failure_restores_files_and_deps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile: str,
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, profile=profile, docker=True))
+    sync_dir = project / "backend" if PROFILES[profile].layout == "split" else project
+    uv_lock = sync_dir / "uv.lock"
+    uv_lock.write_text("# pre-existing lock\n", encoding="utf-8")
+    before = tree(project)
+
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    updated_versions["DOCKER_UV"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+
+    def mutate_then_fail_uv(_cmd: object, cwd: Path) -> None:
+        (cwd / "pyproject.toml").write_text("# mutated by uv add\n", encoding="utf-8")
+        (cwd / "uv.lock").write_text("# mutated lock\n", encoding="utf-8")
+        raise reposeed.update.UpdateError("uv add failed mid-sync")
+
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", mutate_then_fail_uv)
+    capsys.readouterr()
+
+    assert main(["update", str(project)]) == 1
+    err = capsys.readouterr().err
+    assert "error: uv add failed mid-sync" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_rollback_on_write_metadata_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    before = tree(project)
+
+    def fail_metadata(*_args: object, **_kwargs: object) -> None:
+        raise OSError("metadata disk error")
+
+    monkeypatch.setattr(reposeed.update, "write_metadata", fail_metadata)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13"]) == 1
+    err = capsys.readouterr().err
+    assert "error: metadata disk error" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_rollback_on_keyboard_interrupt_exits_130(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12", no_github_actions=False))
+    (project / ".editorconfig").unlink()
+    before = tree(project)
+
+    real_write = reposeed.update.write_file
+    calls = 0
+
+    def interrupt_second_write(path: Path, text: str, *, root: Path | None = None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt
+        real_write(path, text, root=root)
+
+    monkeypatch.setattr(reposeed.update, "write_file", interrupt_second_write)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13", "--no-github-actions"]) == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "error:" not in captured.err
+    assert "Rolled back update changes" in captured.err
+    assert tree(project) == before
+    assert not (project / MARKER_NAME).exists()
+
+
+def test_update_clean_commit_and_dry_run_leave_no_marker_or_backup_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    created_trackers: list[RollbackTracker] = []
+    seen_backup_dirs: list[Path] = []
+    real_tracker_cls = RollbackTracker
+
+    class SpyTracker(real_tracker_cls):
+        def __init__(
+            self,
+            root: Path,
+            *,
+            watch_scopes: tuple[str, ...] | None = None,
+            temp_backups: bool = False,
+        ) -> None:
+            super().__init__(root, watch_scopes=watch_scopes, temp_backups=temp_backups)
+            created_trackers.append(self)
+
+        def backup(self, path: Path) -> None:
+            super().backup(path)
+            if self.backup_dir is not None and self.backup_dir not in seen_backup_dirs:
+                seen_backup_dirs.append(self.backup_dir)
+
+    monkeypatch.setattr(reposeed.update, "RollbackTracker", SpyTracker)
+    capsys.readouterr()
+
+    # 1. --dry-run must never create a RollbackTracker, marker, or temp backup dir.
+    assert main(["update", str(project), "--python", "3.13", "--dry-run"]) == 0
+    assert created_trackers == []
+    assert seen_backup_dirs == []
+    assert not (project / MARKER_NAME).exists()
+
+    # 2. Real update creates temp backup dir during execution and cleans up both on commit.
+    assert main(["update", str(project), "--python", "3.13"]) == 0
+    assert len(created_trackers) == 1
+    assert len(seen_backup_dirs) == 1
+    assert not seen_backup_dirs[0].exists()
+    assert not (project / MARKER_NAME).exists()
+    assert load_metadata(project).options.python == "3.13"
+
+
+def test_update_failed_rollback_preserves_marker_and_reports_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _scaffold(tmp_path, replace(BASE, python="3.12"))
+    pyproject_before = (project / "pyproject.toml").read_bytes()
+    meta_before = (project / METADATA_FILE).read_bytes()
+
+    def fail_metadata(*_args: object, **_kwargs: object) -> None:
+        raise OSError("metadata write boom")
+
+    real_restore = reposeed.rollback._restore_backup_file
+    failed_once = False
+
+    def fail_one_restore(target: Path, snapshot: Path) -> str | None:
+        nonlocal failed_once
+        if target.name == "pyproject.toml" and not failed_once:
+            failed_once = True
+            return "permission denied"
+        return real_restore(target, snapshot)
+
+    monkeypatch.setattr(reposeed.update, "write_metadata", fail_metadata)
+    monkeypatch.setattr(reposeed.rollback, "_restore_backup_file", fail_one_restore)
+    capsys.readouterr()
+
+    assert main(["update", str(project), "--python", "3.13"]) == 1
+    err = capsys.readouterr().err
+    assert "error: metadata write boom" in err
+    assert "Rollback failed" in err
+    assert "permission denied" in err
+    assert MARKER_NAME in err
+    assert "Backup snapshots remain at " in err
+    assert (project / MARKER_NAME).is_file()
+    # Other backed-up files were still restored even though pyproject.toml failed.
+    assert (project / METADATA_FILE).read_bytes() == meta_before
+    assert (project / "pyproject.toml").read_bytes() != pyproject_before
+
+    # Extract and clean up the preserved temp backup directory from stderr.
+    marker_phrase = "Backup snapshots remain at "
+    backup_path_str = err.split(marker_phrase, 1)[1].strip().rstrip(".")
+    backup_dir = Path(backup_path_str)
+    assert backup_dir.is_dir()
+    reposeed.rollback._remove_tree(backup_dir)
+
+
+@pytest.mark.parametrize("repo_mode", ["clean_git", "dirty_git", "non_git"])
+def test_update_rollback_across_clean_allow_dirty_and_non_git_repos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    repo_mode: str,
+) -> None:
+    no_git = repo_mode == "non_git"
+    project = _scaffold(tmp_path, replace(BASE, no_git=no_git, docker=True))
+    if not no_git:
+        _init_git_repo(project)
+    if repo_mode == "dirty_git":
+        (project / "README.md").write_text("# Dirty uncommitted edit\n", encoding="utf-8")
+
+    before = tree(project)
+    updated_versions = dict(bundled_versions())
+    updated_versions["PY_RUFF"] = "9.9.9"
+    updated_versions["DOCKER_UV"] = "99.0.0"
+    monkeypatch.setattr(reposeed.check, "bundled_versions", lambda: updated_versions)
+
+    def fail_uv(_cmd: object, cwd: Path) -> None:
+        (cwd / "pyproject.toml").write_text("# corrupted by uv\n", encoding="utf-8")
+        raise reposeed.update.UpdateError("uv sync failed")
+
+    monkeypatch.setattr(reposeed.update, "_run_uv_command", fail_uv)
+    capsys.readouterr()
+
+    cli_args = ["update", str(project)]
+    if repo_mode == "dirty_git":
+        cli_args.append("--allow-dirty")
+
+    assert main(cli_args) == 1
+    err = capsys.readouterr().err
+    assert "error: uv sync failed" in err
+    assert "Rolled back update changes" in err
+    assert tree(project) == before
+    assert not (project / MARKER_NAME).exists()

@@ -24,6 +24,7 @@ from reposeed.versions import VersionsError
 
 if TYPE_CHECKING:
     from reposeed.create import ScaffoldError
+    from reposeed.update import UpdateRollbackError
 
 VERSION_FORMATS = ("0.0.0", "0.0")
 DEFAULT_VERSION_FORMAT = "0.0.0"
@@ -458,6 +459,42 @@ def _report_scaffold_error(failure: "ScaffoldError") -> int:
     return code
 
 
+def _update_recovery_message(
+    target: Path,
+    *,
+    cleanup_status: str,
+    cleanup_error: OSError | None,
+    backup_dir: Path | None,
+) -> str:
+    from reposeed.rollback import MARKER_NAME
+
+    if cleanup_status == "cleaned":
+        return f"Rolled back update changes in: {target}"
+    backup_note = f" Backup snapshots remain at {backup_dir}." if backup_dir is not None else ""
+    return (
+        f"Rollback failed in {target} ({cleanup_error}). "
+        f"Check {target / MARKER_NAME} and restore affected files before retrying."
+        f"{backup_note}"
+    )
+
+
+def _report_update_rollback_error(failure: "UpdateRollbackError") -> int:
+    cause = failure.cause
+    code = 130 if isinstance(cause, KeyboardInterrupt) else 1
+    if not isinstance(cause, KeyboardInterrupt):
+        print(f"error: {cause}", file=sys.stderr)
+    print(
+        _update_recovery_message(
+            failure.target,
+            cleanup_status=failure.cleanup_status,
+            cleanup_error=failure.cleanup_error,
+            backup_dir=failure.backup_dir,
+        ),
+        file=sys.stderr,
+    )
+    return code
+
+
 def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"reposeed {command}",
@@ -737,7 +774,13 @@ def _execute_update_namespace(
 
     from reposeed.check import FilterError
     from reposeed.metadata import MetadataError
-    from reposeed.update import ConflictMode, UpdateError, UpdateOptions, run_update
+    from reposeed.update import (
+        ConflictMode,
+        UpdateError,
+        UpdateOptions,
+        UpdateRollbackError,
+        run_update,
+    )
 
     resolved_conflict: ConflictMode
     if conflict == "rej":
@@ -768,6 +811,8 @@ def _execute_update_namespace(
         )
     except (MetadataError, FilterError) as error:
         return _fail(2, error)
+    except UpdateRollbackError as failure:
+        return _report_update_rollback_error(failure)
     except (UpdateError, VersionsError, TemplateError, OSError) as error:
         return _fail(1, error)
     except (KeyboardInterrupt, EOFError):
