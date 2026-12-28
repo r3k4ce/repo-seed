@@ -252,13 +252,13 @@ Generated projects record their scaffold profile, options, and applied version
 pins in `.reposeed.json`:
 
 ```bash
-reposeed check [PATH] [--only PATTERN]
-reposeed diff [PATH] [--only PATTERN]
+reposeed check [PATH] [--only PATTERN] [--exclude PATTERN] [--json]
+reposeed diff [PATH] [--only PATTERN] [--exclude PATTERN] [--json] [-e|--exit-code]
 reposeed update [PATH] [--dry-run] [--only PATTERN] [--allow-dirty]
 ```
 
-* `reposeed check`: inspect a generated project for pin and template drift (exits `0` if clean, `1` if drifted, `2` if `.reposeed.json` is missing or invalid).
-* `reposeed diff`: show pin deltas and unified diffs without modifying files.
+* `reposeed check`: inspect a generated project for pin and template drift (exits `0` if clean, `1` if drifted, `2` if `.reposeed.json` is missing or invalid). Pass `--json` to emit a versioned JSON report (`schema_version: 1`) on `stdout`.
+* `reposeed diff`: show pin deltas and unified diffs without modifying files (exits `0` by default; pass `-e` / `--exit-code` to exit `1` when drift is detected and `0` when clean). Pass `--json` to emit the same versioned JSON report (`schema_version: 1`) with a `diff` string per drifted file.
 * `reposeed update`: apply managed template and pin updates safely; refuses to modify a git repository with uncommitted changes unless `--allow-dirty` is passed.
 
 ### Configuration and environment variables

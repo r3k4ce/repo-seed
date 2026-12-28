@@ -498,6 +498,19 @@ def _inspect_parser(command: str, description: str) -> argparse.ArgumentParser:
         action="store_true",
         help="Include starter files when paired with --only.",
     )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit machine-readable JSON output (schema_version 1).",
+    )
+    if command == "diff":
+        parser.add_argument(
+            "-e",
+            "--exit-code",
+            action="store_true",
+            help="Exit with status 1 when drift is detected (0 when clean).",
+        )
     return parser
 
 
@@ -513,16 +526,25 @@ def _run_inspect(command: str, args: Sequence[str]) -> int:
         only: list[str] = namespace.only
         exclude: list[str] = namespace.exclude
         force = bool(namespace.force)
+        json_output = bool(namespace.json_output)
+        exit_code = bool(namespace.exit_code) if command == "diff" else False
     except KeyboardInterrupt:
         return 130
 
-    from reposeed.check import FilterError, run_check, run_diff
+    from reposeed.check import FilterError, InspectOptions, run_check, run_diff
     from reposeed.metadata import MetadataError
 
+    inspect_options = InspectOptions(
+        only=tuple(only),
+        exclude=tuple(exclude),
+        include_starter=force,
+        json_output=json_output,
+        exit_code=exit_code,
+    )
     try:
         if command == "check":
-            return run_check(target, only=only, exclude=exclude, include_starter=force)
-        return run_diff(target, only=only, exclude=exclude, include_starter=force)
+            return run_check(target, inspect_options)
+        return run_diff(target, inspect_options)
     except (MetadataError, FilterError) as error:
         return _fail(2, error)
     except (VersionsError, TemplateError, OSError) as error:
